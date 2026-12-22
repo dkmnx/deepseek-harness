@@ -29,7 +29,7 @@ function expectCoverageShardTimingRestore(lanes: Record<string, unknown>[], pref
 }
 
 describe('CI workflow', () => {
-  it('keeps at most twenty-one worker jobs active across PR workflows while Python runtime targets follow the SDK suite', () => {
+  it('keeps at most twenty-two worker jobs active across PR workflows while Python runtime targets follow the SDK suite', () => {
     const ci = loadWorkflow('.github/workflows/ci.yml')
     const ciWindows = loadWorkflow('.github/workflows/ci-windows.yml')
     const ciPython = loadWorkflow('.github/workflows/ci-python.yml')
@@ -163,6 +163,8 @@ describe('CI workflow', () => {
     // do not need it, or its downstream jobs beside them. Coverage counts its
     // two shards and the benchmarks their two phases; the coverage and
     // benchmark report jobs start after them and are not counted.
+    // The Rune lane (`windows-rune`) adds one Windows lane, so the
+    // concurrent-worker ceiling is 22 rather than 21.
     const needsBuild = (job: unknown): boolean => isRecord(job) && [job.needs].flat().includes('node-24-build')
     expect(ordinaryJobs.map(([name]) => name)).toContain('node-24-build')
     expect(needsBuild(webSnapshot)).toBe(true)
@@ -175,8 +177,8 @@ describe('CI workflow', () => {
     const linuxActive = Math.max(whileBuilding, onBuildOutput)
     const beforeSdk = linuxActive + compatibilityLimit + windowsActive + 1
     const afterSdk = linuxActive + compatibilityLimit + windowsActive + Math.max(1, targets.split(',').length)
-    expect(beforeSdk).toBeLessThanOrEqual(21)
-    expect(afterSdk).toBeLessThanOrEqual(21)
+    expect(beforeSdk).toBeLessThanOrEqual(22)
+    expect(afterSdk).toBeLessThanOrEqual(22)
   })
 
   it('keeps required PR verdicts covering runtime and publisher jobs', () => {
@@ -234,6 +236,7 @@ describe('CI workflow', () => {
       'windows-coverage-report',
       'windows-native-tests',
       'windows-publisher',
+      'windows-rune',
     ])
   })
 
@@ -792,7 +795,7 @@ describe('CI workflow', () => {
     expect(serialGate!.env).toMatchObject({ DSH_COVERAGE_TEST_TIMEOUT_MS: '90000' })
 
     expect(aggregate.needs).not.toContain('windows')
-    expect(windowsAggregate.needs).toEqual(['windows-publisher', 'windows-build', 'windows-coverage', 'windows-coverage-report', 'windows-native-tests'])
+    expect(windowsAggregate.needs).toEqual(['windows-publisher', 'windows-build', 'windows-coverage', 'windows-coverage-report', 'windows-native-tests', 'windows-rune'])
     expect(windowsAggregate.name).toBe('windows checks passed')
     expect(windowsAggregate['runs-on']).toBe(aggregate['runs-on'])
     expect(windowsAggregate.if).toBe(aggregate.if)

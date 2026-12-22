@@ -10,7 +10,7 @@ PR 检查把相互独立的作业排在为资源规划而非数据依赖引入�
 
 ## 决策
 
-[ci-workflow.spec.ts](../../../../scripts/ci-workflow.spec.ts) 中的计划峰值从十七个 worker job 提高到二十一个。该上限按现有阶段模型计入两个 publisher smoke、两条 compatibility 腿，以及和 Windows publisher smoke 并行的 Windows build。
+[ci-workflow.spec.ts](../../../../scripts/ci-workflow.spec.ts) 中的计划峰值从十七个 worker job 提高到二十二个。该上限按现有阶段模型计入两个 publisher smoke、两条 compatibility 腿、和 Windows publisher smoke 并行的 Windows build，以及 Rune 复用构建（`windows-rune`）。
 
 从 [ci.yml](../../../../.github/workflows/ci.yml) 与 [ci-windows.yml](../../../../.github/workflows/ci-windows.yml) 中移除仅为并发而设的串行关系：
 
@@ -18,7 +18,7 @@ PR 检查把相互独立的作业排在为资源规划而非数据依赖引入�
 - `node-compat` 设置 `max-parallel: 2` 且不再依赖 `publisher-isolated`，使两个受支持 Node 版本与其他通道同时启动。
 - `windows-build` 不再依赖 `windows-publisher`；必需的 `windows checks passed` 判定仍同时依赖两者。
 
-保留传递产物或决定最终结果的依赖。Linux 消费方需要[构建产物](../../../../docs/development.zh.md#typescript-project-layout)，Python 构建需要计划与 SDK wheel 包，覆盖率报告需要各分片。Windows 最终检查等待发布验证、构建、覆盖率分片、覆盖率报告与原生测试。[编译器决策](2026-11-28-typescript-7-native-compiler.zh.md)说明第二次类型检查的成本。[基准测试要求](../../../../benchmarks/AGENTS.md)独立于并发作业上限。
+保留传递产物或决定最终结果的依赖。Linux 消费方需要[构建产物](../../../../docs/development.zh.md#typescript-project-layout)，Python 构建需要计划与 SDK wheel 包，覆盖率报告需要各分片。Windows 最终检查等待发布验证、构建、覆盖率分片、覆盖率报告、原生测试与 Rune 复用构建。[编译器决策](2026-11-28-typescript-7-native-compiler.zh.md)说明第二次类型检查的成本。[基准测试要求](../../../../benchmarks/AGENTS.md)独立于并发作业上限。
 
 ## 考虑过的替代方案
 
@@ -28,8 +28,8 @@ PR 检查把相互独立的作业排在为资源规划而非数据依赖引入�
 
 **提高 GitHub 或 Blacksmith 的运行器并发额度。** 这并非仓库状态，也不能消除掩盖独立工作的依赖；运行器池饱和仍需单独由运维处理。
 
-**取消上限守卫。** 不采用，因为该守卫限制共享运行器负载并使工作流拓扑可审查；新的计划最大值为二十一。
+**取消上限守卫。** 不采用，因为该守卫限制共享运行器负载并使工作流拓扑可审查；新的计划最大值为二十二。
 
 ## 影响
 
-相互独立的发布、兼容性、构建与 Windows 作业同时启动，检查列表不再等待仅为并发而设的依赖。声明的最大活跃 worker job 提高到二十一个，后续新增必须更新 spec 公式与共享资源理由。artifact 消费者、Python plan 与 wheel 阶段、覆盖率报表及必需判定仍保留必要排队。实际运行器可用性造成的排队不会因仓库工作流改动而消失。
+相互独立的发布、兼容性、构建与 Windows 作业同时启动，检查列表不再等待仅为并发而设的依赖。声明的最大活跃 worker job 提高到二十二个，后续新增必须更新 spec 公式与共享资源理由。artifact 消费者、Python plan 与 wheel 阶段、覆盖率报表及必需判定仍保留必要排队。实际运行器可用性造成的排队不会因仓库工作流改动而消失。
