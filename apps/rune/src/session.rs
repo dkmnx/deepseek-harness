@@ -43,3 +43,12 @@ impl SessionSummary {
     haystacks.iter().any(|value| value.contains(&query))
   }
 }
+/// One host search hit.
+#[derive(Clone, Debug, Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionSearchItem {
+  /// Session identity.
+  pub session_id: String,
+  /// Matching text excerpt.
+  pub snippet: String,
+}

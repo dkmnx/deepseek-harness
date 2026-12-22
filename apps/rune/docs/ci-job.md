@@ -13,7 +13,7 @@ Decision:
   `Swatinem/rust-cache@v2` scoped to `apps/rune`.
 - Command: `pwsh -NoProfile -File scripts/check.ps1`, which runs `cargo build --locked`,
   `cargo test`, `cargo fmt --check`, `cargo clippy --no-deps -- -D warnings`, then renders and
-  asserts the `list`, `filtered`, `session`, and `auth` scenes and runs a `--script` smoke.
+  asserts the `list`, `filtered`, `session`, `live`, and `auth` scenes and runs a `--script` smoke.
 - Concurrency budget: the job adds one Windows worker lane, so the documented PR ceiling rises from
   21 to 22 in `scripts/ci-workflow.spec.ts` (title, both `toBeLessThanOrEqual` assertions, the
   blocking list, and the aggregate `needs` list). The implemented Agent Note

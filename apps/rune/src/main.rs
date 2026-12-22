@@ -4,10 +4,10 @@ use rune::TextStyle;
 use rune::{Cx, El, Tx, Waker, col, row, text, text_input};
 
 use host::{Conn, DshState};
-use model::adapter::SESSION_ID;
 use session::SessionSummary;
 use session_view::palette::Pal;
 
+mod assistant_stream;
 mod host;
 mod model;
 mod p0_apis;
@@ -26,15 +26,7 @@ fn setup(s: &mut DshState, waker: Waker) {
 fn poll(s: &mut DshState, now: f64, tx: &mut Tx) -> bool {
   s.clock = now;
   s.now_ms = NOW_MS_BASE + (now * 1000.0) as i64;
-  let mut changed = false;
-  let events = s.events.take();
-  if let Some(events) = &events {
-    while let Ok(event) = events.try_recv() {
-      s.apply(event);
-      changed = true;
-    }
-  }
-  s.events = events;
+  let changed = s.poll_network();
   changed | session_view::poll(s, now, tx)
 }
 
@@ -71,6 +63,7 @@ fn session_row(summary: &SessionSummary, p: &Pal) -> El {
     id
   };
   let cwd = cwd_label(&summary.cwd);
+  let id = summary.session_id.clone();
   row()
     .key(&summary.session_id)
     .h(28.0)
@@ -79,23 +72,29 @@ fn session_row(summary: &SessionSummary, p: &Pal) -> El {
     .px(8.0)
     .gap(8.0)
     .center_y()
+    .on_press(move |s: &mut DshState| s.select(&id))
     .child(text(marker).color(color))
     .child(text(label).color(p.text))
     .children((!cwd.is_empty()).then(|| text(cwd).color(p.muted)))
 }
 
 fn status(s: &DshState, p: &Pal) -> El {
-  let detail = match &s.conn {
-    Conn::AuthRequired(message) | Conn::Refused(message) => message.clone(),
-    Conn::Ready { home } => home.clone(),
-    Conn::Connecting => {
-      if s.last_error.is_empty() {
-        format!("{} sessions", s.sessions.len())
-      } else {
-        s.last_error.clone()
+  let detail = if !s.follow_error.is_empty() {
+    s.follow_error.clone()
+  } else {
+    match &s.conn {
+      Conn::AuthRequired(message) | Conn::Refused(message) => message.clone(),
+      Conn::Ready { home } if !s.last_error.is_empty() => s.last_error.clone(),
+      Conn::Ready { home } => home.clone(),
+      Conn::Connecting => {
+        if s.last_error.is_empty() {
+          format!("{} sessions", s.sessions.len())
+        } else {
+          s.last_error.clone()
+        }
       }
+      Conn::Disconnected => String::new(),
     }
-    Conn::Disconnected => String::new(),
   };
   col()
     .w_full()
@@ -119,6 +118,29 @@ fn view(s: &DshState, cx: &mut Cx<DshState>) -> El {
     .map(|summary| session_row(summary, &p))
     .collect();
 
+  let hits: Vec<El> = s
+    .search_items
+    .iter()
+    .map(|item| {
+      let id = item.session_id.clone();
+      row()
+        .key(format!("hit-{}", item.session_id))
+        .w_full()
+        .radius(6.0)
+        .px(8.0)
+        .py(4.0)
+        .gap(6.0)
+        .on_press(move |s: &mut DshState| s.select(&id))
+        .child(text(short_id(&item.session_id)).color(p.text))
+        .child(text(item.snippet.clone()).color(p.muted))
+    })
+    .collect();
+  let search_note = if s.search_error.is_empty() {
+    String::new()
+  } else {
+    s.search_error.clone()
+  };
+
   let sidebar = col()
     .key("dsh-sidebar")
     .w(300.0)
@@ -137,29 +159,45 @@ fn view(s: &DshState, cx: &mut Cx<DshState>) -> El {
           text_input(&s.filter, TextStyle::new(13.0, 440.0))
             .key("dsh-filter")
             .label("Filter sessions")
-            .on_edit(|s: &mut DshState| &mut s.filter),
+            .on_edit(|s: &mut DshState| &mut s.filter)
+            .on_submit(|s: &mut DshState, _tx: &mut Tx| s.request_search()),
         ),
     )
+    .children((!search_note.is_empty()).then(|| text(search_note).color(p.danger)))
+    .children((!hits.is_empty()).then(|| {
+      col()
+        .key("dsh-search-hits")
+        .w_full()
+        .gap(4.0)
+        .child(text("Host matches").color(p.muted))
+        .children(hits)
+    }))
     .child(col().key("dsh-sessions").w_full().children(rows));
 
-  let body = if s.show_timeline {
-    col()
+  let older = s
+    .selected
+    .as_ref()
+    .and_then(|session| s.transcripts.get(session))
+    .is_some_and(|transcript| transcript.has_more);
+  let body = match (s.selected.clone(), s.selected_transcript()) {
+    (Some(session), Some(transcript)) => col()
       .key("dsh-timeline")
       .w_full()
       .grow(1.0)
       .shrink()
       .min_h(0.0)
-      .child(session_view::read_only(
-        s,
-        &p,
-        SESSION_ID,
-        Some(&s.transcript),
-      ))
-  } else {
-    col()
+      .children(older.then(|| {
+        row()
+          .key("dsh-older")
+          .w_full()
+          .padding(6.0)
+          .child(text("Earlier history is not loaded.").color(p.muted))
+      }))
+      .child(session_view::read_only(s, &p, &session, Some(transcript))),
+    _ => col()
       .key("dsh-empty")
       .w_full()
-      .child(text("Select a session to read its transcript.").color(p.muted))
+      .child(text("Select a session to read its transcript.").color(p.muted)),
   };
 
   let main = col()
@@ -183,7 +221,114 @@ fn view(s: &DshState, cx: &mut Cx<DshState>) -> El {
     .children(session_view::overlays(s, &p, cx))
 }
 
+/// Folds a snapshot through the app's own `adopt_snapshot`; returns message, part, and drop counts.
+fn fold_records(
+  session: &str,
+  records: Vec<serde_json::Value>,
+  cursor: u64,
+  has_more: bool,
+) -> (usize, usize, u64) {
+  let mut state = host::DshState::offline();
+  state.selected = Some(session.to_owned());
+  state
+    .transcripts
+    .insert(session.to_owned(), host::SessionTranscript::start(session));
+  state.adopt_snapshot(records, cursor, has_more, None);
+  let Some(transcript) = state.transcripts.get(session) else {
+    return (0, 0, 0);
+  };
+  let parts = transcript
+    .model
+    .messages
+    .iter()
+    .map(|message| match message {
+      opencode_kit::model::Message::Assistant(assistant) => assistant.parts.len(),
+      _ => 1,
+    })
+    .sum();
+  (transcript.model.messages.len(), parts, transcript.dropped)
+}
+
 fn main() {
+  if let Some(index) = std::env::args().position(|arg| arg == "--follow") {
+    let Some(session) = std::env::args().nth(index + 1) else {
+      eprintln!("usage: dsh-rune --follow <sessionId>");
+      std::process::exit(1);
+    };
+    let (base, token) = host::connection_config();
+    let Some(token) = token.filter(|value| !value.is_empty()) else {
+      eprintln!("set DSH_TOKEN or pass --token-stdin");
+      std::process::exit(1);
+    };
+    let config = transport::Config { base, token };
+    // The app holds the `$events` generation open while it follows, so the diagnostic does too.
+    let events = transport::spawn(config.clone(), std::sync::Arc::new(|| {}));
+    match events.recv_timeout(std::time::Duration::from_secs(15)) {
+      Ok(transport::Event::Ready { .. }) => {}
+      other => {
+        eprintln!("event stream not ready: {other:?}");
+        std::process::exit(1);
+      }
+    }
+    let stream = transport::follow::open(config, session.clone(), std::sync::Arc::new(|| {}), None);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut summary = serde_json::json!({
+      "snapshot": false,
+      "cursor": 0,
+      "records": 0,
+      "entries": 0,
+      "frames": 0,
+      "types": Vec::<String>::new(),
+    });
+    while std::time::Instant::now() < deadline {
+      let Ok(event) = stream
+        .events
+        .recv_timeout(std::time::Duration::from_millis(500))
+      else {
+        continue;
+      };
+      match event {
+        transport::follow::FollowEvent::Snapshot {
+          records,
+          cursor,
+          has_more,
+          ..
+        } => {
+          summary["snapshot"] = true.into();
+          summary["cursor"] = cursor.into();
+          summary["records"] = records.len().into();
+          summary["hasMore"] = has_more.into();
+          let types: Vec<String> = records
+            .iter()
+            .filter_map(|record| record["event"]["type"].as_str().map(str::to_owned))
+            .collect();
+          summary["types"] = serde_json::json!(types);
+          let folded = fold_records(&session, records, cursor, has_more);
+          summary["messages"] = folded.0.into();
+          summary["parts"] = folded.1.into();
+          summary["dropped"] = folded.2.into();
+          break;
+        }
+        transport::follow::FollowEvent::Entry { .. } => {
+          summary["entries"] = (summary["entries"].as_u64().unwrap_or(0) + 1).into();
+        }
+        transport::follow::FollowEvent::Frame { .. } => {
+          summary["frames"] = (summary["frames"].as_u64().unwrap_or(0) + 1).into();
+        }
+        transport::follow::FollowEvent::Failed { code, message } => {
+          summary["error"] = serde_json::json!(format!("{code}: {message}"));
+          break;
+        }
+        transport::follow::FollowEvent::Closed => break,
+      }
+    }
+    println!("{}", serde_json::to_string(&summary).unwrap_or_default());
+    if summary["snapshot"] == false {
+      std::process::exit(1);
+    }
+    return;
+  }
+
   if std::env::args().any(|arg| arg == "--sessions") {
     let (base, token) = host::connection_config();
     let Some(token) = token.filter(|value| !value.is_empty()) else {
@@ -220,10 +365,8 @@ fn main() {
         s.sessions = host::fixture_sessions();
         s.filter = rune::TextEdit::new("alpha");
       }),
-      ("session", |s: &mut DshState| {
-        s.show_timeline = true;
-        s.transcript = model::adapter::fixture_transcript();
-      }),
+      ("session", |s: &mut DshState| host::install_fixture(s)),
+      ("live", |s: &mut DshState| host::install_live_fixture(s)),
     ],
     fonts: rune_theme_opencode::FONTS,
     families: rune_theme_opencode::FAMILIES,

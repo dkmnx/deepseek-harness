@@ -254,6 +254,69 @@ fn host(http: Vec<Http>, ws: Vec<Ws>, list: Vec<List>) -> Host {
   }
 }
 
+/// A host whose mux socket serves one scripted `session/follow` stream per connection.
+fn follow_host(scripts: Vec<Vec<serde_json::Value>>) -> (Host, Arc<Mutex<Vec<serde_json::Value>>>) {
+  let opens = Arc::new(Mutex::new(Vec::new()));
+  let ws_port = fake_follow(scripts, Arc::clone(&opens));
+  let connects = Arc::new(Mutex::new(Vec::new()));
+  let port = fake_http(
+    vec![Http::Accept; 8],
+    vec![List::Ok; 8],
+    ws_port,
+    Arc::clone(&connects),
+  );
+  (
+    Host {
+      base: format!("http://127.0.0.1:{port}"),
+      connects,
+    },
+    opens,
+  )
+}
+
+fn fake_follow(
+  scripts: Vec<Vec<serde_json::Value>>,
+  opens: Arc<Mutex<Vec<serde_json::Value>>>,
+) -> u16 {
+  let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+  let port = listener.local_addr().unwrap().port();
+  let steps = Arc::new(Mutex::new(VecDeque::from(scripts)));
+  thread::spawn(move || {
+    for stream in listener.incoming() {
+      let Ok(stream) = stream else { continue };
+      let Ok(mut socket) = tungstenite::accept(stream) else {
+        continue;
+      };
+      let Ok(tungstenite::Message::Text(open)) = socket.read() else {
+        continue;
+      };
+      let Ok(frame) = serde_json::from_str::<serde_json::Value>(open.as_str()) else {
+        continue;
+      };
+      opens.lock().unwrap().push(frame.clone());
+      let stream_id = frame["streamId"].as_str().unwrap_or("x").to_owned();
+      let valid = frame["endpoint"] == "session/follow"
+        && frame["payload"]["args"]["request"]["address"]["sessionId"].is_string()
+        && frame["payload"]["args"]["request"]["assistantStream"] == true;
+      let script = steps.lock().unwrap().pop_front().unwrap_or_default();
+      if valid {
+        for value in script {
+          let item = json!({ "type": "item", "streamId": stream_id, "value": value });
+          let _ = socket.send(tungstenite::Message::Text(item.to_string().into()));
+        }
+      }
+      let _ = socket.send(tungstenite::Message::Text(
+        json!({ "type": "end", "streamId": stream_id })
+          .to_string()
+          .into(),
+      ));
+      thread::sleep(Duration::from_millis(100));
+      let _ = socket.close(None);
+    }
+  });
+  port
+}
+
 fn config(host: &Host, token: &str) -> Config {
   Config {
     base: host.base.clone(),
@@ -397,6 +460,70 @@ fn missing_result_ok_is_invalid() {
   let host = host(vec![Http::Accept], vec![], vec![List::MissingOk]);
   let error = fetch_sessions(&config(&host, "good")).expect_err("invalid envelope");
   assert!(error.contains("invalid result"), "{error}");
+}
+
+#[test]
+fn follow_stream_parses_snapshot_entries_and_frames() {
+  let script = vec![
+    json!({
+      "type": "snapshot",
+      "header": { "id": "ses_alpha" },
+      "cursor": 4,
+      "records": [{ "type": "event", "event": { "seq": 4, "type": "user/message", "data": {} } }],
+      "hasMore": true,
+      "projections": { "asOfSeq": 4, "values": {} },
+      "assistantStream": { "revision": 2, "activeAttempt": { "attemptId": "a1" } },
+    }),
+    json!({
+      "type": "event",
+      "event": { "seq": 5, "type": "assistant/message", "data": {} },
+    }),
+    json!({
+      "type": "assistant-stream",
+      "frame": { "type": "chunk", "attemptId": "a1", "revision": 3, "index": 0, "time": 1, "chunk": {} },
+    }),
+  ];
+  let (host, opens) = follow_host(vec![script]);
+  let follow = super::follow::open(
+    config(&host, "good"),
+    "ses_alpha".to_owned(),
+    Arc::new(|| {}),
+    None,
+  );
+  let rx = &follow.events;
+  let next = |rx: &std::sync::mpsc::Receiver<super::follow::FollowEvent>| {
+    rx.recv_timeout(Duration::from_secs(5))
+      .expect("follow event")
+  };
+  match next(rx) {
+    super::follow::FollowEvent::Snapshot {
+      records,
+      cursor,
+      has_more,
+      baseline,
+    } => {
+      assert_eq!(records.len(), 1);
+      assert_eq!(cursor, 4);
+      assert!(has_more);
+      assert_eq!(baseline.expect("baseline")["revision"], 2);
+    }
+    other => panic!("expected a snapshot, got {other:?}"),
+  }
+  match next(rx) {
+    super::follow::FollowEvent::Entry { event } => assert_eq!(event["seq"], 5),
+    other => panic!("expected an entry, got {other:?}"),
+  }
+  match next(rx) {
+    super::follow::FollowEvent::Frame { frame } => assert_eq!(frame["revision"], 3),
+    other => panic!("expected a frame, got {other:?}"),
+  }
+  assert!(matches!(next(rx), super::follow::FollowEvent::Closed));
+  let opens = opens.lock().unwrap();
+  assert_eq!(opens.len(), 1);
+  assert_eq!(
+    opens[0]["payload"]["args"]["request"]["address"]["sessionId"],
+    "ses_alpha"
+  );
 }
 
 #[test]

@@ -1,5 +1,6 @@
 //! Host connection: `/connect` bootstrap, unary RPC, and the Remote mux socket.
 
+pub mod follow;
 pub mod mux;
 
 #[cfg(test)]
@@ -250,7 +251,7 @@ fn backoff(attempt: u32) -> Duration {
 }
 
 #[derive(Debug)]
-enum ConnectError {
+pub(crate) enum ConnectError {
   Status(u16),
   Unsupported(String),
   Transport(String),
@@ -283,7 +284,7 @@ fn transport_text(error: ureq::Transport) -> String {
   }
 }
 
-fn connect(config: &Config) -> Result<(String, Url), ConnectError> {
+pub(crate) fn connect(config: &Config) -> Result<(String, Url), ConnectError> {
   let mut url = Url::parse(&format!("{}/connect", config.base.trim_end_matches('/')))
     .map_err(|error| ConnectError::Transport(error.to_string()))?;
   url
@@ -330,6 +331,28 @@ fn connect(config: &Config) -> Result<(String, Url), ConnectError> {
 pub fn fetch_sessions(config: &Config) -> Result<Vec<SessionSummary>, String> {
   let (cookie, _ws) = connect(config).map_err(|error| error.to_string())?;
   list_sessions(&config.base, &cookie).map_err(|error| error.to_string())
+}
+
+/// Search session content on the host.
+pub fn search_sessions(
+  config: &Config,
+  query: &str,
+) -> Result<Vec<crate::session::SessionSearchItem>, String> {
+  let (cookie, _ws) = connect(config).map_err(|error| error.to_string())?;
+  let value = rpc(
+    &config.base,
+    &cookie,
+    "session/search",
+    json!({ "request": { "query": query } }),
+  )
+  .map_err(|error| error.to_string())?;
+  #[derive(Deserialize)]
+  struct SearchValue {
+    items: Vec<crate::session::SessionSearchItem>,
+  }
+  let search: SearchValue =
+    serde_json::from_value(value).map_err(|error| format!("invalid search result: {error}"))?;
+  Ok(search.items)
 }
 
 fn list_sessions(base: &str, cookie: &str) -> Result<Vec<SessionSummary>, RpcError> {

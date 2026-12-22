@@ -33,6 +33,50 @@ Client frames: `open` `{streamId, endpoint, payload}`, `item` `{streamId, value?
 details}}`, `end` `{streamId}`. The parser mirrors
 [`packages/api/gateway/src/stream-protocol.ts`](../../../packages/api/gateway/src/stream-protocol.ts).
 
+### `session/follow` frames
+
+`session/follow` sends one `snapshot`, then durable entries, then live assistant frames
+([`packages/api/session-controller/src/types.ts`](../../../packages/api/session-controller/src/types.ts)
+`SessionFollowFrame`):
+
+| Value                                                  | Meaning                                                           |
+| ------------------------------------------------------ | ----------------------------------------------------------------- |
+| `{type:'snapshot', cursor, records, hasMore, assistantStream?}` | Opening window: durable entries, the covered seq, and whether older messages stayed on the Host |
+| `{type:'event', event}`                                | One durable Session event with its `seq`                          |
+| `{type:'assistant-stream', frame}`                     | Live `start`, `chunk`, or `end` assistant frame                   |
+
+`assistant/attempt` settles an attempt that entered no model history, so it renders as a failed
+step and never as a message. `assistant/message` carries the full content plus the compact `stream`.
+
+Each stream opens over its own socket: `/connect` mints a Peer and Cookie per call, and the Host
+refuses a second socket on one Cookie with `409`
+([`packages/client/connection/README.md`](../../../packages/client/connection/README.md)). The
+client therefore runs one `/connect` for `$events` and one per followed Session.
+
+## Journal rules
+
+- The snapshot's `cursor` is the last durable `seq` it covered.
+- A durable entry applies only when its `seq` is the next one; duplicates are dropped, and a hole
+  reopens the stream for a fresh snapshot instead of guessing.
+- Live chunks never move the durable cursor. `end` is the only settlement trigger, and an
+  `abandoned` outcome discards the attempt by reopening the stream.
+
+## Assistant-stream fold
+
+| Frame     | Required fields                                                     | Rule                                          |
+| --------- | ------------------------------------------------------------------- | --------------------------------------------- |
+| `start`   | `attemptId`, `revision`, `startedAfterSeq`, `turn`, `step`          | Opens the attempt; a second open rebaselines  |
+| `chunk`   | `attemptId`, `revision`, `index`, `time`, `chunk`                   | `index` must be dense; a skip rebaselines     |
+| `end`     | `attemptId`, `revision`, `index`, `outcome`                         | Commits or abandons the attempt               |
+
+`revision` counts the Host's accepted frames for that Session and restarts at `1` for a new Agent
+lifecycle. A revision gap rebaselines without rendering. The snapshot baseline
+(`{revision, activeAttempt?}`) seeds the attempt and replays `activeAttempt.stream` up to
+`nextIndex`, so a reconnect continues the same text instead of duplicating it. `chunk.chunk` is a
+raw `StreamChunk` (`text-delta`, `reasoning-delta`, `tool-call-delta`, …); the baseline `stream`
+instead holds compact `text-chunks` / `reasoning-chunks` / `tool-call-chunks` / `chunk` records
+([`packages/llm/llm/src/assistant-stream.ts`](../../../packages/llm/llm/src/assistant-stream.ts)).
+
 ## Forwarded waterfalls
 
 | Event                    | Request                                                    | Legal reply                                                    |
@@ -50,10 +94,19 @@ slice wires the reply path.
 
 ## Known limits
 
+- The follow request omits `maxMessages`, so the Host applies its default window of 50 messages
+  ([`packages/api/session-controller/src/history.ts`](../../../packages/api/session-controller/src/history.ts)
+  `DEFAULT_MAX_MESSAGES`). `hasMore` renders as an "Earlier history is not loaded" row; paging back
+  is not implemented.
 - The local filter matches `sessionId`, `cwd`, and the parent id as a lowercased substring. It does
-  not fold width or diacritics and does not split the query into terms; host search replaces it
-  when the follow stream lands.
+  not fold width or diacritics and does not split the query into terms. Enter submits the same text
+  to `session/search`, and a newer query drops the older result.
 - TLS (`wss`) is not supported by the socket client yet; the connection halts with a message.
+- Durable events with no transcript role are counted, not rendered: `turn/*`, `step/start`,
+  `request/header`, `job/*`, `workspace/changes`, `goal/change`, `agent/inbox/spliced`, and
+  `assistant/attempt` without an open message.
+- Injected `user/message` context (`source.kind` other than `user`) is not rendered yet; notices
+  arrive with the composer slice.
 
 ## Exact Fetch routes
 
