@@ -11,9 +11,9 @@ Decision:
   self-hosted pool, or `dsh-windows-2025-16core`), under native `pwsh`.
 - Toolchain: `dtolnay/rust-toolchain@1.99.1` with `components: clippy,rustfmt`, plus
   `Swatinem/rust-cache@v2` scoped to `apps/rune`.
-- Command: `pwsh -NoProfile -File scripts/slice0-check.ps1`, which runs `cargo build --locked`,
-  `cargo fmt --check`, `cargo clippy --no-deps -- -D warnings`, `--list-scenes`, `--snap`,
-  `--tree`, and a `--script` smoke, then asserts the tree.
+- Command: `pwsh -NoProfile -File scripts/check.ps1`, which runs `cargo build --locked`,
+  `cargo test`, `cargo fmt --check`, `cargo clippy --no-deps -- -D warnings`, then renders and
+  asserts the `list`, `filtered`, `session`, and `auth` scenes and runs a `--script` smoke.
 - Concurrency budget: the job adds one Windows worker lane, so the documented PR ceiling rises from
   21 to 22 in `scripts/ci-workflow.spec.ts` (title, both `toBeLessThanOrEqual` assertions, the
   blocking list, and the aggregate `needs` list). The implemented Agent Note

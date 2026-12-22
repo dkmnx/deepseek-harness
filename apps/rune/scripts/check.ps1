@@ -1,0 +1,129 @@
+# Acceptance check: build, render the session list and timeline, and assert the headless trees.
+# Fails non-zero when a scene, assertion, or test fails.
+param(
+  [string]$Out = (Join-Path $env:TEMP "dsh-rune-check")
+)
+
+$ErrorActionPreference = "Stop"
+$app = Split-Path -Parent $PSScriptRoot
+
+if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
+  $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE ".cargo" }
+  $cargoBin = Join-Path $cargoHome "bin"
+  if (Test-Path (Join-Path $cargoBin "cargo.exe")) {
+    $env:PATH = "$cargoBin;$env:PATH"
+  } else {
+    throw "cargo is not on PATH (install the 1.99.1 toolchain)"
+  }
+}
+
+function Get-TreeNodes($Node, $Acc) {
+  if ($null -eq $Node) { return }
+  if ($Node -is [System.Management.Automation.PSCustomObject]) {
+    $names = $Node.PSObject.Properties.Name
+    if ($names -contains "role") { [void]$Acc.Roles.Add([string]$Node.role) }
+    if ($names -contains "text") { [void]$Acc.Texts.Add([string]$Node.text) }
+    if ($names -contains "name") { [void]$Acc.Texts.Add([string]$Node.name) }
+    foreach ($property in $Node.PSObject.Properties) { Get-TreeNodes $property.Value $Acc }
+    return
+  }
+  if ($Node -is [System.Collections.IEnumerable] -and $Node -isnot [string]) {
+    foreach ($item in $Node) { Get-TreeNodes $item $Acc }
+  }
+}
+
+function Read-Tree($Path) {
+  if (-not (Test-Path $Path) -or (Get-Item $Path).Length -le 0) { throw "tree missing: $Path" }
+  $raw = Get-Content $Path -Raw
+  $json = $raw | ConvertFrom-Json
+  if ($null -eq $json.accessibility) { throw "accessibility subtree is missing: $Path" }
+  $acc = [pscustomobject]@{
+    Roles = [System.Collections.Generic.HashSet[string]]::new()
+    Texts = [System.Collections.Generic.HashSet[string]]::new()
+  }
+  Get-TreeNodes $json.accessibility $acc
+  if ($acc.Roles.Count -eq 0) { throw "accessibility subtree has no roles: $Path" }
+  [pscustomobject]@{ Raw = $raw; Roles = $acc.Roles; Texts = $acc.Texts }
+}
+
+Push-Location $app
+try {
+  $hostLine = (& rustc -vV) | Where-Object { $_ -like "host:*" }
+  # Printed, not asserted: an arm64 Windows runner should still pass.
+  Write-Output $hostLine
+  Write-Output (& cargo -V)
+
+  New-Item -ItemType Directory -Force -Path $Out | Out-Null
+  $listPng = Join-Path $Out "list.png"
+  $listTree = Join-Path $Out "list-tree.json"
+  $sessionPng = Join-Path $Out "session.png"
+  $sessionTree = Join-Path $Out "session-tree.json"
+  $authTree = Join-Path $Out "auth-tree.json"
+  $filteredTree = Join-Path $Out "filtered-tree.json"
+  $script = Join-Path $Out "script.json"
+  Remove-Item $listPng, $listTree, $filteredTree, $sessionPng, $sessionTree, $authTree, $script -ErrorAction SilentlyContinue
+
+  cargo build --locked
+  if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
+
+  cargo test
+  if ($LASTEXITCODE -ne 0) { throw "cargo test failed" }
+
+  cargo fmt --check
+  if ($LASTEXITCODE -ne 0) { throw "cargo fmt --check failed" }
+
+  cargo clippy --no-deps -- -D warnings
+  if ($LASTEXITCODE -ne 0) { throw "cargo clippy failed" }
+
+  $exe = Join-Path $app "target\debug\dsh-rune.exe"
+  if (-not (Test-Path $exe)) { throw "binary missing at $exe" }
+
+  $scenes = (& $exe --list-scenes) | Out-String
+  if ($LASTEXITCODE -ne 0) { throw "list-scenes failed" }
+  foreach ($scene in @("list", "session", "filtered", "auth")) {
+    if ($scenes -notmatch "(?m)^\s*$scene\s*$") { throw "scene '$scene' is not listed" }
+  }
+
+  & $exe --snap $listPng --scene list
+  if ($LASTEXITCODE -ne 0) { throw "list snap failed" }
+  if (-not (Test-Path $listPng) -or (Get-Item $listPng).Length -le 0) { throw "list snap wrote no image" }
+  & $exe --tree $listTree --scene list
+  if ($LASTEXITCODE -ne 0) { throw "list tree failed" }
+  $list = Read-Tree $listTree
+  if ($list.Raw -notmatch "Sessions") { throw "session list heading missing from tree" }
+  if (-not ($list.Texts | Where-Object { $_ -like "*fixture*" })) { throw "fixture rows missing from the list tree" }
+
+  & $exe --tree $filteredTree --scene filtered
+  if ($LASTEXITCODE -ne 0) { throw "filtered tree failed" }
+  $filtered = Read-Tree $filteredTree
+  if (-not ($filtered.Texts | Where-Object { $_ -like "*alpha*" })) { throw "filtered row missing" }
+  if ($filtered.Texts | Where-Object { $_ -like "*beta*" }) { throw "filter did not hide the beta row" }
+
+  & $exe --snap $sessionPng --scene session
+  if ($LASTEXITCODE -ne 0) { throw "session snap failed" }
+  & $exe --tree $sessionTree --scene session
+  if ($LASTEXITCODE -ne 0) { throw "session tree failed" }
+  $session = Read-Tree $sessionTree
+  if ($session.Raw -notmatch "Refactor the gateway retry loop") { throw "timeline prompt missing" }
+  if (-not ($session.Texts | Where-Object { $_ -like "*ConnectionController*" })) {
+    throw "timeline assistant text missing from accessibility nodes"
+  }
+  if (-not $session.Roles.Contains("scroll-view")) { throw "timeline scroll-view role missing" }
+
+  & $exe --tree $authTree --scene auth
+  if ($LASTEXITCODE -ne 0) { throw "auth tree failed" }
+  $auth = Read-Tree $authTree
+  if (-not ($auth.Texts | Where-Object { $_ -like "*DSH_TOKEN*" })) { throw "token-required banner missing" }
+
+  # Flag-acceptance smoke: an empty event list proves `--script` is accepted and the app still
+  # renders. Input replay is covered separately.
+  '{"events":[]}' | Set-Content -Path $script -NoNewline
+  & $exe --script $script --scene list
+  if ($LASTEXITCODE -ne 0) { throw "script smoke failed" }
+
+  Write-Output "PASS rune-client: build, tests, list, filtered, timeline, auth, accessibility"
+  Write-Output "artifacts: $Out"
+}
+finally {
+  Pop-Location
+}

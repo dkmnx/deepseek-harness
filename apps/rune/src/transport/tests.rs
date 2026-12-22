@@ -1,0 +1,415 @@
+//! Fake-host tests for the connect, mux, and reconnect paths.
+
+use std::collections::VecDeque;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+use serde_json::json;
+
+use super::{Config, Event, fetch_sessions, spawn};
+
+#[derive(Clone, Copy)]
+enum Http {
+  Accept,
+  Unauthorized,
+  Missing,
+}
+
+#[derive(Clone, Copy)]
+enum List {
+  Ok,
+  Unauthorized,
+  WrongRpcId,
+  MissingOk,
+}
+
+#[derive(Clone, Copy)]
+enum Ws {
+  Ready,
+  EmitFirst,
+  Malformed,
+  Reject409,
+  ReadyThenClose,
+}
+
+struct Host {
+  base: String,
+  connects: Arc<Mutex<Vec<String>>>,
+}
+
+fn sessions() -> serde_json::Value {
+  json!({
+    "items": [
+      {
+        "sessionId": "ses_alpha",
+        "updatedAt": 1_700_000_000_000i64,
+        "running": true,
+        "blank": false,
+        "agentAvailable": true,
+        "cwd": "/work/alpha"
+      },
+      {
+        "sessionId": "ses_beta",
+        "updatedAt": 1_699_999_940_000i64,
+        "running": false,
+        "blank": false,
+        "agentAvailable": false,
+        "parentSessionId": "ses_alpha"
+      }
+    ]
+  })
+}
+
+fn http_response(stream: &mut TcpStream, status: &str, extra: &str) {
+  let response =
+    format!("HTTP/1.1 {status}\r\n{extra}Content-Length: 0\r\nConnection: close\r\n\r\n");
+  let _ = stream.write_all(response.as_bytes());
+}
+
+fn read_request(stream: &mut TcpStream) -> String {
+  let mut buffer = Vec::new();
+  let mut chunk = [0u8; 2048];
+  let mut headers_end = None;
+  while headers_end.is_none() {
+    match stream.read(&mut chunk) {
+      Ok(0) | Err(_) => break,
+      Ok(read) => {
+        buffer.extend_from_slice(&chunk[..read]);
+        headers_end = buffer
+          .windows(4)
+          .position(|window| window == b"\r\n\r\n")
+          .map(|at| at + 4);
+      }
+    }
+  }
+  if let Some(end) = headers_end {
+    let headers = String::from_utf8_lossy(&buffer[..end]).to_lowercase();
+    let length = headers
+      .lines()
+      .find_map(|line| line.strip_prefix("content-length:"))
+      .and_then(|value| value.trim().parse::<usize>().ok())
+      .unwrap_or(0);
+    while buffer.len() < end + length {
+      match stream.read(&mut chunk) {
+        Ok(0) | Err(_) => break,
+        Ok(read) => buffer.extend_from_slice(&chunk[..read]),
+      }
+    }
+  }
+  String::from_utf8_lossy(&buffer).into_owned()
+}
+
+fn fake_http(
+  http: Vec<Http>,
+  list: Vec<List>,
+  ws_port: u16,
+  connects: Arc<Mutex<Vec<String>>>,
+) -> u16 {
+  let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+  let port = listener.local_addr().unwrap().port();
+  let steps = Arc::new(Mutex::new(VecDeque::from(http)));
+  let list_steps = Arc::new(Mutex::new(VecDeque::from(list)));
+  thread::spawn(move || {
+    for stream in listener.incoming() {
+      let Ok(mut stream) = stream else { continue };
+      let request = read_request(&mut stream);
+      let path = request.lines().next().unwrap_or_default();
+      if path.contains("/connect") {
+        let token = path
+          .split("token=")
+          .nth(1)
+          .and_then(|rest| rest.split('&').next())
+          .unwrap_or_default()
+          .to_owned();
+        connects.lock().unwrap().push(token);
+        match steps.lock().unwrap().pop_front().unwrap_or(Http::Accept) {
+          Http::Accept => {
+            let location = format!("ws://127.0.0.1:{ws_port}/api/remote.mux");
+            http_response(
+              &mut stream,
+              "302 Found",
+              &format!("Location: {location}\r\nSet-Cookie: dsh-auth=test; Path=/\r\n"),
+            );
+          }
+          Http::Unauthorized => http_response(&mut stream, "401 Unauthorized", ""),
+          Http::Missing => http_response(&mut stream, "404 Not Found", ""),
+        }
+      } else if path.contains("/api/session/list") {
+        let parsed = request
+          .split("\r\n\r\n")
+          .nth(1)
+          .and_then(|body| serde_json::from_str::<serde_json::Value>(body).ok());
+        let rpc_id = parsed
+          .as_ref()
+          .and_then(|body| body["rpcId"].as_str().map(str::to_owned))
+          .unwrap_or_else(|| "rpc-unknown".to_owned());
+        let args_valid = parsed
+          .as_ref()
+          .and_then(|body| body["payload"]["args"].as_object())
+          .is_some_and(|args| {
+            args
+              .get("_request")
+              .is_some_and(serde_json::Value::is_object)
+          });
+        let mode = list_steps.lock().unwrap().pop_front().unwrap_or(List::Ok);
+        let envelope = if !args_valid {
+          json!({
+            "type": "server-response",
+            "rpcId": rpc_id,
+            "result": { "ok": false, "error": {
+              "code": "gateway/arguments-invalid",
+              "message": "session/list: args fields do not match the descriptor",
+              "details": {}
+            } },
+          })
+        } else if matches!(mode, List::Unauthorized) {
+          http_response(&mut stream, "401 Unauthorized", "");
+          continue;
+        } else {
+          let id = if matches!(mode, List::WrongRpcId) {
+            "rpc-other".to_owned()
+          } else {
+            rpc_id
+          };
+          let result = if matches!(mode, List::MissingOk) {
+            json!({})
+          } else {
+            json!({ "ok": true, "value": sessions() })
+          };
+          json!({ "type": "server-response", "rpcId": id, "result": result })
+        };
+        let body = envelope.to_string();
+        let response = format!(
+          "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+          body.len()
+        );
+        let _ = stream.write_all(response.as_bytes());
+      } else {
+        http_response(&mut stream, "404 Not Found", "");
+      }
+    }
+  });
+  port
+}
+
+fn fake_ws(actions: Vec<Ws>) -> u16 {
+  let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+  let port = listener.local_addr().unwrap().port();
+  let steps = Arc::new(Mutex::new(VecDeque::from(actions)));
+  thread::spawn(move || {
+    for stream in listener.incoming() {
+      let Ok(stream) = stream else { continue };
+      let action = steps.lock().unwrap().pop_front().unwrap_or(Ws::Ready);
+      match action {
+        Ws::Reject409 => {
+          let mut stream = stream;
+          let _ = stream.write_all(b"HTTP/1.1 409 Conflict\r\nContent-Length: 0\r\n\r\n");
+        }
+        Ws::Ready | Ws::ReadyThenClose | Ws::EmitFirst | Ws::Malformed => {
+          let Ok(mut socket) = tungstenite::accept(stream) else {
+            continue;
+          };
+          let _ = socket.read();
+          let ready = json!({
+            "type": "item",
+            "streamId": "x",
+            "value": { "type": "ready", "clientId": "client-1", "host": { "home": "/home" } },
+          });
+          match action {
+            Ws::EmitFirst => {
+              let emit = json!({ "type": "item", "streamId": "x", "value": { "type": "emit", "event": "x", "args": [] } });
+              let _ = socket.send(tungstenite::Message::Text(emit.to_string().into()));
+            }
+            Ws::Malformed => {
+              let _ = socket.send(tungstenite::Message::Text("not json".into()));
+            }
+            Ws::ReadyThenClose => {
+              let _ = socket.send(tungstenite::Message::Text(ready.to_string().into()));
+              thread::sleep(Duration::from_millis(50));
+              let _ = socket.close(None);
+            }
+            Ws::Ready => {
+              let _ = socket.send(tungstenite::Message::Text(ready.to_string().into()));
+              thread::sleep(Duration::from_millis(250));
+            }
+            _ => {}
+          }
+        }
+      }
+    }
+  });
+  port
+}
+
+fn host(http: Vec<Http>, ws: Vec<Ws>, list: Vec<List>) -> Host {
+  let connects = Arc::new(Mutex::new(Vec::new()));
+  let ws_port = fake_ws(ws);
+  let port = fake_http(http, list, ws_port, Arc::clone(&connects));
+  Host {
+    base: format!("http://127.0.0.1:{port}"),
+    connects,
+  }
+}
+
+fn config(host: &Host, token: &str) -> Config {
+  Config {
+    base: host.base.clone(),
+    token: token.to_owned(),
+  }
+}
+
+fn next(rx: &std::sync::mpsc::Receiver<Event>) -> Event {
+  rx.recv_timeout(Duration::from_secs(5))
+    .expect("worker event")
+}
+
+fn start(host: &Host) -> std::sync::mpsc::Receiver<Event> {
+  spawn(config(host, "good"), Arc::new(|| {}))
+}
+
+#[test]
+fn lists_sessions_after_ready() {
+  let host = host(vec![Http::Accept; 8], vec![Ws::Ready; 8], vec![List::Ok; 8]);
+  let rx = start(&host);
+  assert!(matches!(next(&rx), Event::Ready { .. }));
+  match next(&rx) {
+    Event::Sessions(sessions) => {
+      assert_eq!(sessions.len(), 2);
+      assert_eq!(sessions[0].cwd.as_deref(), Some("/work/alpha"));
+      assert_eq!(sessions[1].parent_session_id.as_deref(), Some("ses_alpha"));
+    }
+    other => panic!("expected sessions, got {other:?}"),
+  }
+}
+
+#[test]
+fn lists_sessions_without_a_socket() {
+  let host = host(vec![Http::Accept], vec![], vec![List::Ok]);
+  let sessions = fetch_sessions(&config(&host, "good")).expect("session list");
+  assert_eq!(sessions.len(), 2);
+}
+
+#[test]
+fn transient_connect_status_retries_instead_of_halting() {
+  let host = host(
+    vec![Http::Missing, Http::Accept, Http::Accept, Http::Accept],
+    vec![Ws::Ready; 4],
+    vec![List::Ok; 4],
+  );
+  let rx = start(&host);
+  match next(&rx) {
+    Event::Reconnecting(message) => assert!(message.contains("404"), "{message}"),
+    other => panic!("expected a retry, got {other:?}"),
+  }
+  assert!(matches!(next(&rx), Event::Ready { .. }));
+}
+
+#[test]
+fn rejected_token_stops_the_worker() {
+  let host = host(
+    vec![Http::Unauthorized; 4],
+    vec![Ws::Ready],
+    vec![List::Ok; 4],
+  );
+  let rx = start(&host);
+  assert!(matches!(next(&rx), Event::AuthRequired(_)));
+  assert_eq!(host.connects.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn non_ready_first_item_retries() {
+  let host = host(
+    vec![Http::Accept; 8],
+    vec![Ws::EmitFirst, Ws::Ready],
+    vec![List::Ok; 8],
+  );
+  let rx = start(&host);
+  assert!(matches!(next(&rx), Event::Reconnecting(_)));
+  assert!(matches!(next(&rx), Event::Ready { .. }));
+}
+
+#[test]
+fn malformed_frame_retries() {
+  let host = host(
+    vec![Http::Accept; 8],
+    vec![Ws::Malformed, Ws::Ready],
+    vec![List::Ok; 8],
+  );
+  let rx = start(&host);
+  assert!(matches!(next(&rx), Event::Reconnecting(_)));
+  assert!(matches!(next(&rx), Event::Ready { .. }));
+}
+
+#[test]
+fn revoked_cookie_reruns_connect_and_halts() {
+  let host = host(
+    vec![Http::Accept, Http::Unauthorized],
+    vec![Ws::ReadyThenClose],
+    vec![List::Ok],
+  );
+  let rx = start(&host);
+  assert!(matches!(next(&rx), Event::Ready { .. }));
+  assert!(matches!(next(&rx), Event::Sessions(_)));
+  assert!(matches!(next(&rx), Event::Reconnecting(_)));
+  assert!(matches!(next(&rx), Event::AuthRequired(_)));
+  assert_eq!(host.connects.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn duplicate_socket_409_is_retried() {
+  let host = host(
+    vec![Http::Accept; 8],
+    vec![Ws::Reject409, Ws::Ready],
+    vec![List::Ok; 8],
+  );
+  let rx = start(&host);
+  assert!(matches!(next(&rx), Event::Reconnecting(_)));
+  assert!(matches!(next(&rx), Event::Ready { .. }));
+}
+
+#[test]
+fn list_failure_rebootstraps_with_a_live_socket() {
+  let host = host(
+    vec![Http::Accept; 8],
+    vec![Ws::Ready],
+    vec![List::Unauthorized, List::Ok],
+  );
+  let rx = start(&host);
+  assert!(matches!(next(&rx), Event::Ready { .. }));
+  assert!(matches!(next(&rx), Event::Reconnecting(_)));
+  assert!(matches!(next(&rx), Event::Ready { .. }));
+  assert!(matches!(next(&rx), Event::Sessions(_)));
+  assert!(host.connects.lock().unwrap().len() >= 2);
+}
+
+#[test]
+fn rpc_id_mismatch_is_a_transport_error() {
+  let host = host(vec![Http::Accept], vec![], vec![List::WrongRpcId]);
+  let error = fetch_sessions(&config(&host, "good")).expect_err("mismatch");
+  assert!(error.contains("rpcId mismatch"), "{error}");
+}
+
+#[test]
+fn missing_result_ok_is_invalid() {
+  let host = host(vec![Http::Accept], vec![], vec![List::MissingOk]);
+  let error = fetch_sessions(&config(&host, "good")).expect_err("invalid envelope");
+  assert!(error.contains("invalid result"), "{error}");
+}
+
+#[test]
+fn token_never_reaches_events_or_debug() {
+  let sentinel = "SENTINEL_TOKEN_abc123";
+  let config = Config {
+    base: "http://127.0.0.1:1".to_owned(),
+    token: sentinel.to_owned(),
+  };
+  assert!(!format!("{config:?}").contains(sentinel));
+  let rx = spawn(config, Arc::new(|| {}));
+  let event = next(&rx);
+  let text = format!("{event:?}");
+  assert!(!text.contains(sentinel), "{text}");
+  assert!(text.contains("connection failed"), "{text}");
+}

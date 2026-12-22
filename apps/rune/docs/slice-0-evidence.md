@@ -49,16 +49,10 @@ warning).
 
 ## Acceptance check
 
-```text
-pwsh -NoProfile -File scripts/slice0-check.ps1
-PASS slice0: build, snap, tree, script, fixture text, accessibility, timeline role
-```
-
-The script prints the host triple and cargo version, runs `cargo build --locked`, `cargo fmt --check`,
-`cargo clippy --no-deps -- -D warnings`, `--list-scenes`, `--snap`, `--tree`, and a `--script` smoke,
-then parses the tree and fails when the fixture text, the accessibility subtree, or the timeline
-`scroll-view` role is missing. The assistant fixture text is asserted through accessibility node
-`name`/`text` values, not only the raw document. `cargo fmt --check` and clippy pass for this crate.
+Slice 0 ran the then-named `scripts/slice0-check.ps1`. The script is now `scripts/check.ps1`; it
+builds, runs the tests, renders the session list, timeline, and auth scenes, and asserts each
+accessibility tree. Slice 0's `PASS` line is not reproduced here because the current script no
+longer emits it.
 
 The `--script` step is a flag-acceptance smoke (an empty event list); it proves the app accepts the
 script flag and still renders, not that input replay works. The composer work covers input replay.

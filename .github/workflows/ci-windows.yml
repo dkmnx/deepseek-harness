@@ -400,7 +400,7 @@ jobs:
         with:
           workspaces: apps/rune -> target
       - name: Build the Rune crate and assert the headless tree
-        run: pwsh -NoProfile -File scripts/slice0-check.ps1
+        run: pwsh -NoProfile -File scripts/check.ps1
 
   # Stable required check for the Windows lanes, with the same semantics as
   # ci.yml's "all checks passed": every blocking job in THIS workflow is
