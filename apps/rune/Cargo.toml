@@ -1,0 +1,42 @@
+[package]
+name = "dsh-rune"
+version = "0.0.1"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "Native Rune client face for DeepSeek Harness"
+
+[dependencies]
+# Rune rev is fixed to the rev the reused OpenCode crates inherit; a different
+# rev compiles two `rune` crates and fails on type identity.
+rune = { git = "https://github.com/anomalyco/rune", rev = "591bc516d500b169855c176a50eab40f38c11dec", default-features = false, features = [
+  "aat", "accessibility", "animated", "autohint", "bmp", "cpu-boot", "desktop-shell",
+  "devtools", "gif", "hunspell", "icc", "ico", "jpeg", "json", "keys-overlay",
+  "layer-effects", "media", "native-file-dialog", "partial-damage", "png",
+  "retained-paint", "svg", "svg-raster", "svg-text", "text-edit", "text-full",
+  "tooling", "tt-hinting", "uber-shaders", "virtual-list", "webp", "wgsl-compiler",
+] }
+# Present so the host root owns the same markdown/mermaid/math feature set the
+# reused crates request; `src/` need not import it directly.
+rune-kit = { package = "rune-kit-core", git = "https://github.com/anomalyco/rune", rev = "591bc516d500b169855c176a50eab40f38c11dec", features = ["markdown", "mermaid", "math"] }
+rune-knobs = { git = "https://github.com/anomalyco/rune", rev = "591bc516d500b169855c176a50eab40f38c11dec" }
+rune-theme-opencode = { git = "https://github.com/anomalyco/rune", rev = "591bc516d500b169855c176a50eab40f38c11dec" }
+
+# OpenCode UI crates, pinned to the inspected rev. The crates are `publish = false`,
+# so they resolve by git rev rather than registry.
+session-view = { git = "https://github.com/anomalyco/opencode", rev = "41cf27661ac641f93ed791face65a9663defc9b3" }
+opencode-ui = { git = "https://github.com/anomalyco/opencode", rev = "41cf27661ac641f93ed791face65a9663defc9b3" }
+opencode-kernel = { git = "https://github.com/anomalyco/opencode", rev = "41cf27661ac641f93ed791face65a9663defc9b3" }
+opencode-kit = { git = "https://github.com/anomalyco/opencode", rev = "41cf27661ac641f93ed791face65a9663defc9b3" }
+
+serde_json = "1"
+# `net-trust` calls `rustls::crypto::ring::default_provider()` but declares rustls
+# without the `ring` feature; OpenCode's workspace enables it by unification. Our
+# root enables it so the reused crate compiles unchanged.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+
+[workspace]
+
+[profile.dev]
+# Keep debug info small for this client build.
+debug = 0
