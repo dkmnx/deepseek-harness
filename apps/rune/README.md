@@ -38,7 +38,9 @@ counts, and exits. `cargo run -- --create <cwd>` prints a new session id, and
 `cargo run -- --send <sessionId> <text>` uploads a small file and sends a prompt with it, printing
 the receipt and `accepted`. `cargo run -- --sidecar-probe [<path>]` starts a sidecar (the given path,
 `DSH_SIDECAR`, or the executable beside the binary), waits for the first session list, prints
-whether it loaded, and stops the child.
+whether it loaded, and stops the child. `cargo run -- --jobs-probe <sessionId>` opens `job/list`
+and prints the row count from the first frame. `cargo run -- --settings-probe` prints the settings
+namespaces and whether the profile is writable.
 
 ## Sidecar
 
@@ -70,8 +72,9 @@ with `sidecar/`, writes a portable directory plus a zip, and prints the receipt.
 
 Scenes: `list` (session rows), `filtered` (a filter query), `session` (the scaffold timeline
 fixture with the composer), `live` (a fixture follow snapshot plus a live chunk replayed through
-the fold), `tools` (a finished tool call card), `subagents` (the reused side panel with a child Session),
-`approval` and `question` (the dock faces), and `auth` (missing token). Pass requires the `--tree` output to contain the expected text, keys, and
+the fold), `tools` (a finished tool call card), `subagents`, `jobs`, and `settings` (the reused side panel with a child
+Session, background jobs, and the settings namespaces), `approval` and `question` (the dock faces), and `auth` (missing
+token). Pass requires the `--tree` output to contain the expected text, keys, and
 roles; a produced PNG alone is not evidence.
 
 ## Evidence

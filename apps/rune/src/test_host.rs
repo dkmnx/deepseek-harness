@@ -129,6 +129,8 @@ pub fn fake_api(
         rpc_reply(&mut stream, body, json!({ "accepted": true }));
       } else if path.starts_with("/api/session/search") {
         rpc_reply(&mut stream, body, json!({ "items": [], "hasMore": false }));
+      } else if path.starts_with("/api/job/kill") {
+        rpc_reply(&mut stream, body, json!({ "outcome": "requested" }));
       } else if path.starts_with("/api/$events/result") {
         rpc_reply(&mut stream, body, Value::Null);
       } else if path.starts_with("/api/session/uploadFileBinary") {
@@ -186,6 +188,34 @@ pub fn fake_ws_events(script: Vec<Value>) -> u16 {
         let _ = socket.send(tungstenite::Message::Text(item.to_string().into()));
       }
       thread::sleep(Duration::from_secs(5));
+    }
+  });
+  port
+}
+
+/// A mux socket that serves one generic Remote stream: echoes the client stream id, sends `script`
+/// as items, then holds the socket open.
+pub fn fake_ws_stream(script: Vec<Value>) -> u16 {
+  let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+  let port = listener.local_addr().unwrap().port();
+  thread::spawn(move || {
+    for stream in listener.incoming() {
+      let Ok(stream) = stream else { continue };
+      let Ok(mut socket) = tungstenite::accept(stream) else {
+        continue;
+      };
+      let Ok(tungstenite::Message::Text(open)) = socket.read() else {
+        continue;
+      };
+      let Ok(frame) = serde_json::from_str::<Value>(open.as_str()) else {
+        continue;
+      };
+      let stream_id = frame["streamId"].as_str().unwrap_or("x").to_owned();
+      for value in &script {
+        let item = json!({ "type": "item", "streamId": stream_id, "value": value });
+        let _ = socket.send(tungstenite::Message::Text(item.to_string().into()));
+      }
+      thread::sleep(Duration::from_secs(3));
     }
   });
   port

@@ -10,9 +10,11 @@ use session_view::palette::Pal;
 mod assistant_stream;
 mod host;
 mod interaction;
+mod job;
 mod model;
 mod p0_apis;
 mod session;
+mod settings;
 mod sidecar;
 #[cfg(test)]
 mod test_host;
@@ -276,6 +278,17 @@ fn view(s: &DshState, cx: &mut Cx<DshState>) -> El {
         .gap(8.0)
         .center_y()
         .child(status(s, &p))
+        .child(
+          row()
+            .key("dsh-settings-button")
+            .radius(6.0)
+            .px(8.0)
+            .h(24.0)
+            .center_y()
+            .fill(p.layer1)
+            .on_press(|s: &mut DshState| s.open_settings_panel())
+            .child(text("Settings").color(p.text)),
+        )
         .children(opencode_feature_panels::view::side_toggle(s, &p)),
     )
     .child(body)
@@ -357,6 +370,79 @@ fn diagnostic_config() -> transport::Config {
 }
 
 fn main() {
+  if std::env::args().any(|arg| arg == "--settings-probe") {
+    let config = diagnostic_config();
+    let _connection = live_connection(config.clone());
+    let shared = _connection.shared.clone();
+    match transport::settings_describe(&shared, &config.base) {
+      Ok(value) => {
+        let namespaces = value["namespaces"].as_array().cloned().unwrap_or_default();
+        let names: Vec<String> = namespaces
+          .iter()
+          .filter_map(|namespace| namespace["ns"].as_str().map(str::to_owned))
+          .collect();
+        let models = namespaces
+          .iter()
+          .find(|namespace| namespace["ns"] == "models")
+          .map(|namespace| namespace["values"].clone())
+          .unwrap_or(serde_json::Value::Null);
+        println!(
+          "{}",
+          serde_json::json!({
+            "writable": value["writable"],
+            "namespaces": names,
+            "models": models,
+          })
+        );
+      }
+      Err(error) => {
+        eprintln!("{error}");
+        std::process::exit(1);
+      }
+    }
+    return;
+  }
+
+  if let Some(index) = std::env::args().position(|arg| arg == "--jobs-probe") {
+    let Some(session) = std::env::args().nth(index + 1) else {
+      eprintln!("usage: dsh-rune --jobs-probe <sessionId>");
+      std::process::exit(1);
+    };
+    let config = diagnostic_config();
+    let payload = serde_json::json!({ "args": { "request": { "sessionId": session } } });
+    let stream = transport::stream::open(
+      config,
+      "job/list".to_owned(),
+      payload,
+      std::sync::Arc::new(|| {}),
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let mut summary = serde_json::json!({ "rows": 0, "received": false });
+    while std::time::Instant::now() < deadline {
+      let Ok(event) = stream
+        .events
+        .recv_timeout(std::time::Duration::from_millis(500))
+      else {
+        continue;
+      };
+      match event {
+        transport::stream::StreamEvent::Item(value) => {
+          if let Some(rows) = job::parse_frame(&value) {
+            summary["rows"] = rows.len().into();
+            summary["received"] = true.into();
+            break;
+          }
+        }
+        transport::stream::StreamEvent::Closed => break,
+      }
+    }
+    println!("{}", serde_json::to_string(&summary).unwrap_or_default());
+    if summary["received"] == false {
+      std::process::exit(1);
+    }
+    return;
+  }
+
   if let Some(index) = std::env::args().position(|arg| arg == "--sidecar-probe") {
     let explicit = std::env::args().nth(index + 1);
     let Some(path) = explicit
@@ -578,6 +664,41 @@ fn main() {
       }),
       ("session", |s: &mut DshState| host::install_fixture(s)),
       ("live", |s: &mut DshState| host::install_live_fixture(s)),
+      ("settings", |s: &mut DshState| {
+        s.conn = Conn::Ready {
+          home: "/work/deepseek-harness".to_owned(),
+        };
+        s.sessions = host::fixture_sessions();
+        s.select("ses_alpha_fixture");
+        s.settings = Some(host::fixture_settings());
+        s.settings_selected = Some("agent-default-model".to_owned());
+        let key = format!("{}:ses_alpha_fixture", host::SETTINGS_PLUGIN);
+        opencode_feature_panels::state::open_side_tab_for_session(
+          s,
+          "ses_alpha_fixture",
+          &key,
+          None,
+          false,
+          false,
+        );
+      }),
+      ("jobs", |s: &mut DshState| {
+        s.conn = Conn::Ready {
+          home: "/work/deepseek-harness".to_owned(),
+        };
+        s.sessions = host::fixture_sessions();
+        s.select("ses_alpha_fixture");
+        s.jobs = host::fixture_jobs();
+        let key = format!("{}:ses_alpha_fixture", host::JOBS_PLUGIN);
+        opencode_feature_panels::state::open_side_tab_for_session(
+          s,
+          "ses_alpha_fixture",
+          &key,
+          None,
+          false,
+          false,
+        );
+      }),
       ("subagents", |s: &mut DshState| {
         s.conn = Conn::Ready {
           home: "/work/deepseek-harness".to_owned(),

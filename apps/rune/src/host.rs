@@ -22,13 +22,20 @@ use session_view::{TimelineHost, ViewState};
 use crate::NOW_MS_BASE;
 use crate::assistant_stream::{Action, LiveTail};
 use crate::interaction::{self, Interaction};
+use crate::job::{self, JobRow};
 use crate::model::adapter::{self, SESSION_ID, fixture_transcript};
 use crate::session::{SessionSearchItem, SessionSummary};
+use crate::settings::{self, Settings};
 use crate::transport::follow::{self, Follow, FollowEvent};
+use crate::transport::stream::{self, StreamEvent};
 use crate::transport::{self, Config, Event};
 
 /// Panel plugin id for the DSH subagent list.
 pub const SUBAGENTS_PLUGIN: &str = "dsh-subagents";
+/// Panel plugin id for the DSH background-job list.
+pub const JOBS_PLUGIN: &str = "dsh-jobs";
+/// Panel plugin id for the DSH settings list.
+pub const SETTINGS_PLUGIN: &str = "dsh-settings";
 
 /// Connection state shown in the shell.
 #[derive(Debug, Default)]
@@ -194,6 +201,21 @@ pub struct DshState {
   pub(crate) now_ms: i64,
   pub(crate) view: ViewState,
   pub(crate) side: rune::Tracked<SideState>,
+  /// Background jobs visible to the selected Session.
+  pub(crate) jobs: Vec<JobRow>,
+  pub(crate) jobs_stream: Option<stream::Stream>,
+  pub(crate) jobs_opened_at: f64,
+  pub(crate) jobs_error: String,
+  /// Session whose jobs tab was already opened automatically.
+  pub(crate) jobs_tab_session: Option<String>,
+  pub(crate) jobs_tx: Sender<Result<(), transport::RpcError>>,
+  pub(crate) jobs_rx: Receiver<Result<(), transport::RpcError>>,
+  /// Settings namespaces from `settings/describe`, when loaded.
+  pub(crate) settings: Option<Settings>,
+  pub(crate) settings_error: String,
+  pub(crate) settings_selected: Option<String>,
+  pub(crate) settings_tx: Sender<Result<Value, transport::RpcError>>,
+  pub(crate) settings_rx: Receiver<Result<Value, transport::RpcError>>,
 }
 
 /// Whether this run renders headlessly (snap/tree/script/frames/trace).
@@ -210,6 +232,8 @@ impl DshState {
     let (upload_tx, upload_rx) = channel();
     let (reply_tx, reply_rx) = channel();
     let (cancel_tx, cancel_rx) = channel();
+    let (jobs_tx, jobs_rx) = channel();
+    let (settings_tx, settings_rx) = channel();
     Self {
       conn: Conn::Disconnected,
       last_error: String::new(),
@@ -259,6 +283,18 @@ impl DshState {
       now_ms: NOW_MS_BASE,
       view: ViewState::default(),
       side: rune::Tracked::new(SideState::default()),
+      jobs: Vec::new(),
+      jobs_stream: None,
+      jobs_opened_at: 0.0,
+      jobs_error: String::new(),
+      jobs_tab_session: None,
+      jobs_tx,
+      jobs_rx,
+      settings: None,
+      settings_error: String::new(),
+      settings_selected: None,
+      settings_tx,
+      settings_rx,
     }
   }
 
@@ -334,6 +370,10 @@ impl DshState {
     self
       .transcripts
       .insert(session_id.to_owned(), SessionTranscript::start(session_id));
+    self.jobs.clear();
+    self.jobs_stream = None;
+    self.jobs_error.clear();
+    self.jobs_tab_session = None;
     self.open_follow(None);
     self.open_subagents_tab(session_id);
   }
@@ -929,10 +969,169 @@ impl DshState {
     changed
   }
 
+  /// Opens the `job/list` stream for the selected Session.
+  fn open_jobs_stream(&mut self) {
+    let (Some(config), Some(wake), Some(session)) = (
+      self.config.clone(),
+      self.wake.clone(),
+      self.selected.clone(),
+    ) else {
+      return;
+    };
+    let payload = serde_json::json!({ "args": { "request": { "sessionId": session } } });
+    self.jobs_stream = Some(stream::open(config, "job/list".to_owned(), payload, wake));
+  }
+
+  /// Applies one `job/list` frame; returns whether the rows changed.
+  fn apply_jobs_frame(&mut self, value: &Value) -> bool {
+    let Some(rows) = job::parse_frame(value) else {
+      return false;
+    };
+    self.jobs = rows;
+    if !self.jobs.is_empty() {
+      let Some(session) = self.selected.clone() else {
+        return true;
+      };
+      if self.jobs_tab_session.as_deref() != Some(session.as_str()) {
+        self.jobs_tab_session = Some(session.clone());
+        let key = format!("{JOBS_PLUGIN}:{session}");
+        opencode_feature_panels::state::open_side_tab_for_session(
+          self, &session, &key, None, false, false,
+        );
+      }
+    }
+    true
+  }
+
+  /// Stops one background job on the human's behalf.
+  pub fn kill_job(&mut self, job_id: &str) {
+    let (Some(session), Some(config), Some(shared)) = (
+      self.selected.clone(),
+      self.config.clone(),
+      self.shared.clone(),
+    ) else {
+      self.jobs_error = "not connected".to_owned();
+      return;
+    };
+    let tx = self.jobs_tx.clone();
+    let wake = self.wake.clone();
+    let id = job_id.to_owned();
+    thread::spawn(move || {
+      let result = transport::kill_job(&shared, &config.base, &session, &id);
+      let _ = tx.send(result);
+      if let Some(wake) = wake {
+        (wake)();
+      }
+    });
+  }
+
+  /// Drains the job stream and kill results; returns whether anything changed.
+  fn poll_jobs(&mut self) -> bool {
+    let mut changed = false;
+    while let Ok(result) = self.jobs_rx.try_recv() {
+      changed = true;
+      match result {
+        Ok(()) => self.jobs_error.clear(),
+        Err(error) => self.jobs_error = error.to_string(),
+      }
+    }
+    if !matches!(self.conn, Conn::Ready { .. }) || self.selected.is_none() {
+      return changed;
+    }
+    if self.jobs_stream.is_none() && self.clock >= self.jobs_opened_at + 1.0 {
+      self.jobs_opened_at = self.clock;
+      self.open_jobs_stream();
+    }
+    let mut events = Vec::new();
+    if let Some(stream) = &self.jobs_stream {
+      while let Ok(event) = stream.events.try_recv() {
+        events.push(event);
+      }
+    }
+    for event in events {
+      changed = true;
+      match event {
+        StreamEvent::Item(value) => {
+          self.apply_jobs_frame(&value);
+        }
+        StreamEvent::Closed => {
+          self.jobs_stream = None;
+          break;
+        }
+      }
+    }
+    changed
+  }
+
+  /// Opens the Settings tab and loads the namespaces.
+  pub fn open_settings_panel(&mut self) {
+    let Some(session) = self.selected.clone() else {
+      self.settings_error = "select a session first".to_owned();
+      return;
+    };
+    let key = format!("{SETTINGS_PLUGIN}:{session}");
+    opencode_feature_panels::state::open_side_tab_for_session(
+      self, &session, &key, None, false, false,
+    );
+    self.refresh_settings();
+  }
+
+  /// Re-reads every settings namespace.
+  pub fn refresh_settings(&mut self) {
+    let (Some(config), Some(shared)) = (self.config.clone(), self.shared.clone()) else {
+      self.settings_error = "not connected".to_owned();
+      return;
+    };
+    let tx = self.settings_tx.clone();
+    let wake = self.wake.clone();
+    self.settings_error.clear();
+    thread::spawn(move || {
+      let result = transport::settings_describe(&shared, &config.base);
+      let _ = tx.send(result);
+      if let Some(wake) = wake {
+        (wake)();
+      }
+    });
+  }
+
+  /// Applies one `settings/describe` reply.
+  fn apply_settings(&mut self, value: &Value) -> bool {
+    match settings::parse_describe(value) {
+      Some(parsed) => {
+        if self.settings_selected.is_none() {
+          self.settings_selected = parsed.namespaces.first().map(|ns| ns.ns.clone());
+        }
+        self.settings = Some(parsed);
+        self.settings_error.clear();
+        true
+      }
+      None => {
+        self.settings_error = "the host returned no settings namespaces".to_owned();
+        false
+      }
+    }
+  }
+
+  /// Drains the settings read; returns whether anything changed.
+  fn poll_settings(&mut self) -> bool {
+    let Ok(result) = self.settings_rx.try_recv() else {
+      return false;
+    };
+    match result {
+      Ok(value) => {
+        self.apply_settings(&value);
+      }
+      Err(error) => self.settings_error = error.to_string(),
+    }
+    true
+  }
+
   /// Drains transport, follow, and search events; returns whether anything changed.
   pub(crate) fn poll_network(&mut self) -> bool {
     let mut changed = false;
     changed |= self.poll_composer();
+    changed |= self.poll_jobs();
+    changed |= self.poll_settings();
 
     if let Some(rx) = &self.sidecar_rx
       && let Ok(result) = rx.try_recv()
@@ -1124,6 +1323,59 @@ pub fn connection_config() -> (String, Option<String>) {
     std::env::var("DSH_TOKEN").ok()
   };
   (base, token)
+}
+
+/// Deterministic settings for the `settings` scene.
+pub fn fixture_settings() -> Settings {
+  Settings {
+    writable: true,
+    namespaces: vec![
+      crate::settings::SettingsNamespace {
+        ns: "agent-default-model".to_owned(),
+        revision: 1,
+        value: serde_json::json!({ "provider": "deepseek", "model": "deepseek-chat" }),
+        user: Some(serde_json::json!({ "model": "deepseek-chat" })),
+      },
+      crate::settings::SettingsNamespace {
+        ns: "connection".to_owned(),
+        revision: 2,
+        value: serde_json::json!({ "reconnect": true }),
+        user: None,
+      },
+      crate::settings::SettingsNamespace {
+        ns: "ui-settings-general".to_owned(),
+        revision: 3,
+        value: serde_json::json!({ "theme": "system" }),
+        user: None,
+      },
+    ],
+  }
+}
+
+/// Deterministic background jobs for the `jobs` scene.
+pub fn fixture_jobs() -> Vec<crate::job::JobRow> {
+  vec![
+    crate::job::JobRow {
+      id: "bash-1".to_owned(),
+      kind: "bash".to_owned(),
+      label: "cargo test".to_owned(),
+      status: "running".to_owned(),
+      progress: Some("12 passed".to_owned()),
+      detail: None,
+      exit_code: None,
+      started_at: NOW_MS_BASE - 30_000,
+    },
+    crate::job::JobRow {
+      id: "bash-2".to_owned(),
+      kind: "bash".to_owned(),
+      label: "pnpm build".to_owned(),
+      status: "completed".to_owned(),
+      progress: None,
+      detail: None,
+      exit_code: Some(0),
+      started_at: NOW_MS_BASE - 600_000,
+    },
+  ]
 }
 
 /// Fixture rows with one subagent child of the alpha session.
@@ -1391,6 +1643,122 @@ impl DockHost for DshState {
   }
 }
 
+impl DshState {
+  /// Renders the settings namespace list and the selected namespace value.
+  fn render_settings(&self, p: &Pal, ctx: &PanelViewCtx<'_>) -> rune::El {
+    let mut list = rune::col()
+      .key(format!("dsh-settings-{}", ctx.tab.id))
+      .w_full()
+      .gap(4.0)
+      .padding(8.0);
+    if !self.settings_error.is_empty() {
+      list = list
+        .child(rune::text(self.settings_error.clone()).color(p.danger))
+        .child(
+          rune::row()
+            .key("settings-refresh")
+            .radius(6.0)
+            .px(6.0)
+            .center_y()
+            .on_press(|s: &mut DshState| s.refresh_settings())
+            .child(rune::text("Retry").color(p.text)),
+        );
+      return list;
+    }
+    let Some(settings) = &self.settings else {
+      return list.child(rune::text("Loading settings…").color(p.muted));
+    };
+    if !settings.writable {
+      list = list.child(rune::text("read-only profile").color(p.muted));
+    }
+    for namespace in &settings.namespaces {
+      let id = namespace.ns.clone();
+      let selected = self.settings_selected.as_deref() == Some(namespace.ns.as_str());
+      list = list.child(
+        rune::row()
+          .key(format!("settings-ns-{}", namespace.ns))
+          .w_full()
+          .radius(6.0)
+          .px(8.0)
+          .py(4.0)
+          .gap(6.0)
+          .center_y()
+          .on_press(move |s: &mut DshState| s.settings_selected = Some(id.clone()))
+          .child(rune::text(namespace.ns.clone()).color(if selected { p.text } else { p.muted }))
+          .child(rune::text(format!("rev {}", namespace.revision)).color(p.faint))
+          .children(
+            namespace
+              .user
+              .is_some()
+              .then(|| rune::text("override").color(p.faint)),
+          ),
+      );
+    }
+    if let Some(selected) = self.settings.as_ref().and_then(|settings| {
+      settings
+        .namespaces
+        .iter()
+        .find(|ns| Some(ns.ns.as_str()) == self.settings_selected.as_deref())
+    }) {
+      let mut value = settings::pretty(&selected.value);
+      if value.len() > 4000 {
+        value.truncate(4000);
+      }
+      list = list.child(
+        rune::col()
+          .key("settings-value")
+          .w_full()
+          .padding(6.0)
+          .child(rune::text(value).color(p.muted)),
+      );
+    }
+    list
+  }
+
+  /// Renders the background-job panel body.
+  fn render_jobs(&self, p: &Pal, ctx: &PanelViewCtx<'_>) -> rune::El {
+    let mut list = rune::col()
+      .key(format!("dsh-jobs-{}", ctx.tab.id))
+      .w_full()
+      .gap(4.0)
+      .padding(8.0);
+    if !self.jobs_error.is_empty() {
+      list = list.child(rune::text(self.jobs_error.clone()).color(p.danger));
+    }
+    for row in &self.jobs {
+      let id = row.id.clone();
+      let label = if row.label.is_empty() {
+        row.id.clone()
+      } else {
+        row.label.clone()
+      };
+      list = list.child(
+        rune::row()
+          .key(&row.id)
+          .w_full()
+          .radius(6.0)
+          .px(8.0)
+          .py(4.0)
+          .gap(6.0)
+          .center_y()
+          .child(rune::text(row.kind.clone()).color(p.faint))
+          .child(rune::text(label).color(p.text))
+          .child(rune::text(row.state_text()).color(p.muted))
+          .children((row.live()).then(|| {
+            rune::row()
+              .key(format!("kill-{}", row.id))
+              .radius(6.0)
+              .px(6.0)
+              .center_y()
+              .on_press(move |s: &mut DshState| s.kill_job(&id))
+              .child(rune::text("Stop").color(p.danger))
+          })),
+      );
+    }
+    list
+  }
+}
+
 impl opencode_kernel::AppEnv for DshState {
   fn clock(&self) -> f64 {
     self.clock
@@ -1427,29 +1795,59 @@ impl PanelsHost for DshState {
   }
 
   fn panel_providers(&self) -> Vec<PanelRegistration> {
-    vec![PanelRegistration::new(
-      SUBAGENTS_PLUGIN,
-      40,
-      SessionPane::Side,
-      false,
-    )]
+    vec![
+      PanelRegistration::new(SETTINGS_PLUGIN, 20, SessionPane::Side, false),
+      PanelRegistration::new(JOBS_PLUGIN, 30, SessionPane::Side, false),
+      PanelRegistration::new(SUBAGENTS_PLUGIN, 40, SessionPane::Side, false),
+    ]
   }
 
   fn panel_list(&self, ctx: &PanelSessionCtx<'_>) -> Vec<PanelTabDesc> {
-    if ctx.plugin != SUBAGENTS_PLUGIN {
-      return Vec::new();
+    match ctx.plugin {
+      SETTINGS_PLUGIN => {
+        let mut tab = PanelTabDesc::new(ctx.session_id, "Settings");
+        tab.badge = self
+          .settings
+          .as_ref()
+          .map(|settings| settings.namespaces.len().to_string());
+        tab.fallback = true;
+        vec![tab]
+      }
+      JOBS_PLUGIN => {
+        if self.jobs.is_empty() {
+          return Vec::new();
+        }
+        let running = self.jobs.iter().filter(|row| row.live()).count();
+        let mut tab = PanelTabDesc::new(ctx.session_id, "Jobs");
+        tab.badge = Some(if running > 0 {
+          running.to_string()
+        } else {
+          self.jobs.len().to_string()
+        });
+        tab.fallback = true;
+        vec![tab]
+      }
+      SUBAGENTS_PLUGIN => {
+        let children = self.children_of(ctx.session_id);
+        if children.is_empty() {
+          return Vec::new();
+        }
+        let mut tab = PanelTabDesc::new(ctx.session_id, "Subagents");
+        tab.badge = Some(children.len().to_string());
+        tab.fallback = true;
+        vec![tab]
+      }
+      _ => Vec::new(),
     }
-    let children = self.children_of(ctx.session_id);
-    if children.is_empty() {
-      return Vec::new();
-    }
-    let mut tab = PanelTabDesc::new(ctx.session_id, "Subagents");
-    tab.badge = Some(children.len().to_string());
-    tab.fallback = true;
-    vec![tab]
   }
 
   fn panel_render(&self, p: &Pal, ctx: &PanelViewCtx<'_>) -> rune::El {
+    if ctx.plugin == SETTINGS_PLUGIN {
+      return self.render_settings(p, ctx);
+    }
+    if ctx.plugin == JOBS_PLUGIN {
+      return self.render_jobs(p, ctx);
+    }
     if ctx.plugin != SUBAGENTS_PLUGIN {
       return rune::el();
     }
@@ -2604,6 +3002,76 @@ mod tests {
     pump_until(&mut state, |state| state.composer_attachments().len() == 2);
     assert_eq!(state.composer_uploading().len(), 0);
   }
+  #[test]
+  fn settings_reply_loads_namespaces() {
+    let mut state = ready_state();
+    let value = json!({
+      "writable": true,
+      "namespaces": [
+        { "ns": "connection", "revision": 2, "value": { "reconnect": true } },
+        { "ns": "agent-default-model", "revision": 1, "value": { "model": "deepseek-chat" } },
+      ],
+    });
+    assert!(state.apply_settings(&value));
+    let settings = state.settings.as_ref().expect("settings");
+    assert_eq!(settings.namespaces.len(), 2);
+    assert_eq!(settings.namespaces[0].ns, "agent-default-model");
+    assert_eq!(
+      state.settings_selected.as_deref(),
+      Some("agent-default-model"),
+      "the first namespace is selected"
+    );
+  }
+
+  #[test]
+  fn refresh_settings_without_a_connection_reports_the_error() {
+    let mut state = state();
+    state.refresh_settings();
+    assert!(state.settings_error.contains("not connected"));
+  }
+
+  #[test]
+  fn jobs_frame_updates_rows_and_opens_the_tab() {
+    let mut state = ready_state();
+    let session = "ses_alpha";
+    state.selected = Some(session.to_owned());
+    state
+      .transcripts
+      .insert(session.to_owned(), SessionTranscript::start(session));
+    let frame = json!({
+      "type": "rows",
+      "jobs": [
+        { "id": "bash-1", "kind": "bash", "label": "cargo test", "status": "running", "progress": "3/10", "startedAt": 1 },
+        { "id": "bash-2", "kind": "bash", "label": "pnpm build", "status": "completed", "startedAt": 2 },
+      ],
+    });
+    assert!(state.apply_jobs_frame(&frame));
+    assert_eq!(state.jobs.len(), 2);
+    assert!(
+      state
+        .jobs
+        .iter()
+        .any(|row| row.id == "bash-1" && row.live())
+    );
+    let tabs = state
+      .side
+      .sessions
+      .get(session)
+      .map(|side| side.tab_state.tabs.all.clone())
+      .unwrap_or_default();
+    assert!(
+      tabs.iter().any(|key| key.starts_with("dsh-jobs:")),
+      "tabs: {tabs:?}"
+    );
+  }
+
+  #[test]
+  fn kill_job_without_a_connection_reports_the_error() {
+    let mut state = state();
+    state.kill_job("bash-1");
+    assert!(state.jobs_error.contains("not connected"));
+  }
+
   #[test]
   fn selecting_a_parent_places_the_subagents_tab() {
     let mut state = DshState::offline();

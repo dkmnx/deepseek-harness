@@ -67,8 +67,10 @@ try {
   $questionTree = Join-Path $Out "question-tree.json"
   $toolsTree = Join-Path $Out "tools-tree.json"
   $subagentsTree = Join-Path $Out "subagents-tree.json"
+  $jobsTree = Join-Path $Out "jobs-tree.json"
+  $settingsTree = Join-Path $Out "settings-tree.json"
   $script = Join-Path $Out "script.json"
-  Remove-Item $listPng, $listTree, $filteredTree, $sessionPng, $sessionTree, $authTree, $liveTree, $approvalTree, $questionTree, $toolsTree, $subagentsTree, $script -ErrorAction SilentlyContinue
+  Remove-Item $listPng, $listTree, $filteredTree, $sessionPng, $sessionTree, $authTree, $liveTree, $approvalTree, $questionTree, $toolsTree, $subagentsTree, $jobsTree, $settingsTree, $script -ErrorAction SilentlyContinue
 
   cargo build --locked
   if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
@@ -87,7 +89,7 @@ try {
 
   $scenes = (& $exe --list-scenes) | Out-String
   if ($LASTEXITCODE -ne 0) { throw "list-scenes failed" }
-  foreach ($scene in @("list", "session", "live", "filtered", "auth", "tools", "subagents", "approval", "question")) {
+  foreach ($scene in @("list", "session", "live", "filtered", "auth", "tools", "subagents", "jobs", "settings", "approval", "question")) {
     if ($scenes -notmatch "(?m)^\s*$scene\s*$") { throw "scene '$scene' is not listed" }
   }
 
@@ -128,6 +130,23 @@ try {
   }
   if (-not $live.Roles.Contains("scroll-view")) { throw "live timeline scroll-view role missing" }
 
+  & $exe --tree $settingsTree --scene settings
+  if ($LASTEXITCODE -ne 0) { throw "settings tree failed" }
+  $settings = Read-Tree $settingsTree
+  if (-not ($settings.Texts | Where-Object { $_ -like "*agent-default-model*" })) { throw "settings namespace missing" }
+  if (-not ($settings.Texts | Where-Object { $_ -like "*deepseek-chat*" })) { throw "settings value missing" }
+  if (-not $settings.Keys.Contains("settings-ns-connection")) { throw "settings row missing" }
+  if (-not $settings.Keys.Contains("settings-value")) { throw "settings value panel missing" }
+
+  & $exe --tree $jobsTree --scene jobs
+  if ($LASTEXITCODE -ne 0) { throw "jobs tree failed" }
+  $jobs = Read-Tree $jobsTree
+  if (-not ($jobs.Texts | Where-Object { $_ -like "*Jobs*" })) { throw "jobs tab missing" }
+  if (-not ($jobs.Texts | Where-Object { $_ -like "*cargo test*" })) { throw "running job row missing" }
+  if (-not ($jobs.Texts | Where-Object { $_ -like "*exit 0*" })) { throw "settled job state missing" }
+  if (-not $jobs.Keys.Contains("dsh-jobs-ses_alpha_fixture")) { throw "jobs panel body missing" }
+  if (-not $jobs.Keys.Contains("kill-bash-1")) { throw "job stop action missing" }
+
   & $exe --tree $subagentsTree --scene subagents
   if ($LASTEXITCODE -ne 0) { throw "subagents tree failed" }
   $subagents = Read-Tree $subagentsTree
@@ -166,7 +185,7 @@ try {
   & $exe --script $script --scene list
   if ($LASTEXITCODE -ne 0) { throw "script smoke failed" }
 
-  Write-Output "PASS rune-client: build, tests, list, filtered, timeline, live, composer, dock, subagents, auth, accessibility"
+  Write-Output "PASS rune-client: build, tests, list, filtered, timeline, live, composer, dock, subagents, jobs, settings, auth, accessibility"
   Write-Output "artifacts: $Out"
 }
 finally {

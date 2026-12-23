@@ -2,6 +2,7 @@
 
 pub mod follow;
 pub mod mux;
+pub mod stream;
 
 #[cfg(test)]
 mod tests;
@@ -509,6 +510,29 @@ pub fn cancel(shared: &Shared, base: &str, session_id: &str) -> Result<(), RpcEr
     &cookie,
     "session/cancel",
     json!({ "request": { "sessionId": session_id } }),
+  )?;
+  Ok(())
+}
+
+/// Reads every settings namespace's redacted values and schema.
+pub fn settings_describe(shared: &Shared, base: &str) -> Result<Value, RpcError> {
+  let cookie = live_cookie(shared)?;
+  rpc(base, &cookie, "settings/describe", json!({}))
+}
+
+/// Stops one background job on a human's behalf.
+pub fn kill_job(
+  shared: &Shared,
+  base: &str,
+  session_id: &str,
+  job_id: &str,
+) -> Result<(), RpcError> {
+  let cookie = live_cookie(shared)?;
+  rpc(
+    base,
+    &cookie,
+    "job/kill",
+    json!({ "request": { "sessionId": session_id, "jobId": job_id } }),
   )?;
   Ok(())
 }

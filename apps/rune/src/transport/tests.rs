@@ -543,7 +543,7 @@ fn token_never_reaches_events_or_debug() {
 
 // --- Unary prompt/cancel/result/upload and forwarded waterfalls ---
 
-use crate::test_host::{fake_api, fake_ws_events};
+use crate::test_host::{fake_api, fake_ws_events, fake_ws_stream};
 
 #[test]
 fn prompt_cancel_and_result_share_the_generation_cookie() {
@@ -693,4 +693,49 @@ fn waterfall_and_cancel_frames_reach_the_ui() {
     Event::Cancelled { event_id } => assert_eq!(event_id, "evt-1"),
     other => panic!("expected a cancellation, got {other:?}"),
   }
+}
+
+#[test]
+fn generic_stream_forwards_job_rows() {
+  let ws = fake_ws_stream(vec![json!({
+    "type": "rows",
+    "jobs": [{ "id": "bash-1", "kind": "bash", "label": "cargo test", "status": "running", "startedAt": 1 }],
+  })]);
+  let (base, _, _) = fake_api(ws, true, Duration::ZERO, Duration::ZERO);
+  let stream = super::stream::open(
+    Config {
+      base,
+      token: "good".to_owned(),
+    },
+    "job/list".to_owned(),
+    json!({ "args": { "request": { "sessionId": "ses_alpha" } } }),
+    Arc::new(|| {}),
+  );
+  match stream
+    .events
+    .recv_timeout(Duration::from_secs(5))
+    .expect("stream item")
+  {
+    super::stream::StreamEvent::Item(value) => {
+      assert_eq!(value["type"], "rows");
+      assert_eq!(value["jobs"][0]["id"], "bash-1");
+    }
+    other => panic!("expected an item, got {other:?}"),
+  }
+}
+
+#[test]
+fn kill_job_sends_the_fenced_request() {
+  let (base, requests, _) = fake_api(1, true, Duration::ZERO, Duration::ZERO);
+  let shared = super::shared_for_test("dsh-auth=test");
+  super::kill_job(&shared, &base, "ses_alpha", "bash-1").expect("kill");
+  let requests = requests.lock().unwrap();
+  let (path, _, body) = requests
+    .iter()
+    .find(|(path, _, _)| path == "/api/job/kill")
+    .expect("kill request");
+  let body: serde_json::Value = serde_json::from_str(body).unwrap();
+  assert_eq!(body["method"], "job/kill");
+  assert_eq!(body["payload"]["args"]["request"]["sessionId"], "ses_alpha");
+  assert_eq!(body["payload"]["args"]["request"]["jobId"], "bash-1");
 }

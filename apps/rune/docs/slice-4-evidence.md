@@ -4,8 +4,9 @@ Exit criteria: a signed bundle runs P0–P1; sidecar port/token handoff verified
 packaging; split panes via reused `opencode-feature-panels` (`PanelsHost`) and code/diff views via
 `opencode-code-view` where P1 needs them.
 
-Status: **sidecar, sidecar-driven host, `rune bundle`, and the P1 panels foundation with a
-subagent panel are done and verified; the remaining P1 views are tracked in the plan's Appendix L.**
+Status: **sidecar, sidecar-driven host, `rune bundle`, and the P1 panels foundation with subagent
+and jobs panels are done and verified; settings, model selection, and a code/diff view remain and
+are tracked in the plan's Appendix L.**
 
 ## Sidecar verification (plan §7)
 
@@ -62,7 +63,34 @@ in **8.3 s**: `dist-exe/deepseek-harness-sdk-runtime-win-x64.exe` (288.8 MB), `-
 - `side` is a `rune::Tracked<SideState>`, so the panels crate's resolved-region cache invalidates when a tab is placed; a plain field left the first empty resolution cached and the strip at zero width.
 - Scene `subagents` asserts the tab, the panel body key, and the child row.
 
-`cargo test` now covers 67 cases (the added host test pins tab placement and the resolved entry).
+`cargo test` now covers 77 cases (the added host tests pin tab placement, the resolved entry, job-row updates, the disconnected kill error, settings parsing, and the namespace selection).
+
+## Jobs panel
+
+- `job/list` runs over a generic Remote stream (`src/transport/stream.rs`): its own `/connect`, the
+  `{args:{request:{sessionId}}}` payload, item values forwarded to the UI, and closure on `end`,
+  socket loss, or drop.
+- `src/job.rs` parses the whole-set `rows` frame into sorted rows (id, kind, label, status,
+  progress/detail/exit code).
+- The `dsh-jobs` panel badges running jobs, lists each job with its kind, label, and state, and
+  offers Stop for a live job through `job/kill` (`{request:{sessionId, jobId}}`).
+- The stream opens once the generation is ready and reopens a second after it closes; switching
+  Sessions clears the rows, the stream, and the error.
+- Real host (temporary `DSH_HOME`): `--create` minted a Session, then `--jobs-probe <session>`
+  printed `{"rows":0,"received":true}` from the Host's first `rows` frame. The fake Host covers
+  non-empty rows, the Stop request args, and the stream forwarding.
+
+## Settings panel
+
+- `settings/describe` is a unary call on the shared generation Cookie; `src/settings.rs` parses
+  `ns`, `revision`, the redacted `value`, and the optional user override, sorted by namespace.
+- The `dsh-settings` panel shows the namespace list with revisions and an override marker, and the
+  selected namespace's redacted value as pretty JSON. The header Settings button opens the tab and
+  refreshes; a failure renders the error beside a Retry action.
+- Real host (temporary `DSH_HOME`): `--settings-probe` returned `writable: true` and 34 namespaces
+  (`session-log-deepseek`, `agent-default-model`, `llm-deepseek`, `connection`, `ui-theme`, …).
+- Writing values (`settings/update`/`replace`/`mutate`) and model selection are the next part of
+  this panel; the read-only view is deliberate until those editors land.
 
 ## Limits
 
