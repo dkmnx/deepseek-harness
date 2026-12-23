@@ -84,6 +84,15 @@ fn rpc_reply(stream: &mut TcpStream, request_body: &str, value: Value) {
   let _ = stream.write_all(response.as_bytes());
 }
 
+fn json_response(stream: &mut TcpStream, value: Value) {
+  let body = value.to_string();
+  let response = format!(
+    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+    body.len()
+  );
+  let _ = stream.write_all(response.as_bytes());
+}
+
 /// Starts a Host that answers `/connect`, `session/list`, prompt, cancel, result, and upload.
 ///
 /// `prompt_delay` holds each prompt reply, so a test can inspect the in-flight state.
@@ -131,6 +140,43 @@ pub fn fake_api(
         rpc_reply(&mut stream, body, json!({ "items": [], "hasMore": false }));
       } else if path.starts_with("/api/job/kill") {
         rpc_reply(&mut stream, body, json!({ "outcome": "requested" }));
+      } else if path.starts_with("/api/changes.summary") {
+        json_response(
+          &mut stream,
+          json!({
+            "turn": 2,
+            "cwd": "/work",
+            "total": 1,
+            "added": 3,
+            "deleted": 1,
+            "files": [{ "path": "src/main.rs", "display": "src/main.rs", "added": 3, "deleted": 1 }],
+          }),
+        );
+      } else if path.starts_with("/api/changes.diff") {
+        json_response(
+          &mut stream,
+          json!({
+            "kind": "text",
+            "path": "src/main.rs",
+            "display": "src/main.rs",
+            "before": true,
+            "after": true,
+            "coarse": false,
+            "hunks": [{ "oldStart": 1, "oldLines": 1, "newStart": 1, "newLines": 1, "lines": ["-a", "+b"] }],
+          }),
+        );
+      } else if path.starts_with("/api/settings/update") {
+        rpc_reply(
+          &mut stream,
+          body,
+          json!({ "ns": "connection", "revision": 3, "value": { "reconnect": false } }),
+        );
+      } else if path.starts_with("/api/session/selectModel") {
+        rpc_reply(
+          &mut stream,
+          body,
+          json!({ "selected": { "provider": "deepseek", "model": "deepseek-chat" } }),
+        );
       } else if path.starts_with("/api/$events/result") {
         rpc_reply(&mut stream, body, Value::Null);
       } else if path.starts_with("/api/session/uploadFileBinary") {

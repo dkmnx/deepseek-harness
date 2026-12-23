@@ -40,7 +40,8 @@ the receipt and `accepted`. `cargo run -- --sidecar-probe [<path>]` starts a sid
 `DSH_SIDECAR`, or the executable beside the binary), waits for the first session list, prints
 whether it loaded, and stops the child. `cargo run -- --jobs-probe <sessionId>` opens `job/list`
 and prints the row count from the first frame. `cargo run -- --settings-probe` prints the settings
-namespaces and whether the profile is writable.
+namespaces and whether the profile is writable, and
+`cargo run -- --settings-write-probe <ns> <json>` merges one patch and prints the new revision. `cargo run -- --changes-probe <sessionId>` reads the latest `workspace/changes` event and prints the summary totals, file count, and first comparison shape.
 
 ## Sidecar
 
@@ -72,8 +73,8 @@ with `sidecar/`, writes a portable directory plus a zip, and prints the receipt.
 
 Scenes: `list` (session rows), `filtered` (a filter query), `session` (the scaffold timeline
 fixture with the composer), `live` (a fixture follow snapshot plus a live chunk replayed through
-the fold), `tools` (a finished tool call card), `subagents`, `jobs`, and `settings` (the reused side panel with a child
-Session, background jobs, and the settings namespaces), `approval` and `question` (the dock faces), and `auth` (missing
+the fold), `tools` (a finished tool call card), `subagents`, `jobs`, `changes`, and `settings` (the reused side
+panel with a child Session, background jobs, a turn's changed files, and the settings namespaces), `approval` and `question` (the dock faces), and `auth` (missing
 token). Pass requires the `--tree` output to contain the expected text, keys, and
 roles; a produced PNG alone is not evidence.
 

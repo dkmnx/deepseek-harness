@@ -520,6 +520,98 @@ pub fn settings_describe(shared: &Shared, base: &str) -> Result<Value, RpcError>
   rpc(base, &cookie, "settings/describe", json!({}))
 }
 
+/// Merges `patch` into one settings namespace and returns its new redacted view.
+pub fn settings_update(
+  shared: &Shared,
+  base: &str,
+  ns: &str,
+  patch: Value,
+  expected_revision: i64,
+) -> Result<Value, RpcError> {
+  let cookie = live_cookie(shared)?;
+  rpc(
+    base,
+    &cookie,
+    "settings/update",
+    json!({ "ns": ns, "patch": patch, "expectedRevision": expected_revision }),
+  )
+}
+
+/// Selects one model for a Session.
+pub fn select_model(
+  shared: &Shared,
+  base: &str,
+  session_id: &str,
+  selection: Value,
+) -> Result<Value, RpcError> {
+  let cookie = live_cookie(shared)?;
+  let mut request = selection;
+  request["sessionId"] = json!(session_id);
+  rpc(
+    base,
+    &cookie,
+    "session/selectModel",
+    json!({ "request": request }),
+  )
+}
+
+/// Reads one announced workspace-change summary for a Session event.
+pub fn changes_summary(
+  shared: &Shared,
+  base: &str,
+  session_id: &str,
+  seq: u64,
+) -> Result<Value, String> {
+  let cookie = shared.cookie().ok_or_else(|| "not connected".to_owned())?;
+  let mut url = Url::parse(&format!(
+    "{}/api/changes.summary",
+    base.trim_end_matches('/')
+  ))
+  .map_err(|error| error.to_string())?;
+  url
+    .query_pairs_mut()
+    .append_pair("sessionId", session_id)
+    .append_pair("seq", &seq.to_string());
+  get_json(&cookie, &url)
+}
+
+/// Reads one changed file's turn-start and turn-end comparison.
+pub fn changes_diff(
+  shared: &Shared,
+  base: &str,
+  session_id: &str,
+  seq: u64,
+  index: usize,
+) -> Result<Value, String> {
+  let cookie = shared.cookie().ok_or_else(|| "not connected".to_owned())?;
+  let mut url = Url::parse(&format!("{}/api/changes.diff", base.trim_end_matches('/')))
+    .map_err(|error| error.to_string())?;
+  url
+    .query_pairs_mut()
+    .append_pair("sessionId", session_id)
+    .append_pair("seq", &seq.to_string())
+    .append_pair("index", &index.to_string());
+  get_json(&cookie, &url)
+}
+
+fn get_json(cookie: &str, url: &Url) -> Result<Value, String> {
+  let response = agent().get(url.as_str()).set("cookie", cookie).call();
+  let response = match response {
+    Ok(response) => response,
+    Err(ureq::Error::Status(status, _)) => {
+      return Err(if status == 404 {
+        "no changes are recorded for that event".to_owned()
+      } else {
+        format!("changes request failed: HTTP {status}")
+      });
+    }
+    Err(ureq::Error::Transport(error)) => return Err(transport_text(error)),
+  };
+  response
+    .into_json()
+    .map_err(|_| "the host returned a non-JSON changes reply".to_owned())
+}
+
 /// Stops one background job on a human's behalf.
 pub fn kill_job(
   shared: &Shared,

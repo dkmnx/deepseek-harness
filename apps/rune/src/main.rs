@@ -8,6 +8,7 @@ use session::SessionSummary;
 use session_view::palette::Pal;
 
 mod assistant_stream;
+mod changes;
 mod host;
 mod interaction;
 mod job;
@@ -280,6 +281,17 @@ fn view(s: &DshState, cx: &mut Cx<DshState>) -> El {
         .child(status(s, &p))
         .child(
           row()
+            .key("dsh-changes-button")
+            .radius(6.0)
+            .px(8.0)
+            .h(24.0)
+            .center_y()
+            .fill(p.layer1)
+            .on_press(|s: &mut DshState| s.open_changes_panel())
+            .child(text("Changes").color(p.text)),
+        )
+        .child(
+          row()
             .key("dsh-settings-button")
             .radius(6.0)
             .px(8.0)
@@ -370,6 +382,130 @@ fn diagnostic_config() -> transport::Config {
 }
 
 fn main() {
+  if let Some(index) = std::env::args().position(|arg| arg == "--changes-probe") {
+    let Some(session) = std::env::args().nth(index + 1) else {
+      eprintln!("usage: dsh-rune --changes-probe <sessionId>");
+      std::process::exit(1);
+    };
+    let config = diagnostic_config();
+    let _connection = live_connection(config.clone());
+    let shared = _connection.shared.clone();
+    let stream = transport::follow::open(
+      config.clone(),
+      session.clone(),
+      std::sync::Arc::new(|| {}),
+      None,
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let mut change: Option<(u64, i64)> = None;
+    while std::time::Instant::now() < deadline {
+      let Ok(event) = stream
+        .events
+        .recv_timeout(std::time::Duration::from_millis(500))
+      else {
+        continue;
+      };
+      match event {
+        transport::follow::FollowEvent::Snapshot { records, .. } => {
+          for record in records {
+            if record["type"] != "event" || record["event"]["type"] != "workspace/changes" {
+              continue;
+            }
+            let seq = record["event"]["seq"].as_u64().unwrap_or_default();
+            let turn = record["event"]["data"]["turn"].as_i64().unwrap_or_default();
+            if turn > 0 && change.is_none_or(|(seen, _)| seq > seen) {
+              change = Some((seq, turn));
+            }
+          }
+          break;
+        }
+        transport::follow::FollowEvent::Entry { event } => {
+          if event["type"] == "workspace/changes" {
+            let seq = event["seq"].as_u64().unwrap_or_default();
+            let turn = event["data"]["turn"].as_i64().unwrap_or_default();
+            if turn > 0 && change.is_none_or(|(seen, _)| seq > seen) {
+              change = Some((seq, turn));
+            }
+          }
+        }
+        transport::follow::FollowEvent::Closed => break,
+        _ => {}
+      }
+    }
+    let Some((seq, turn)) = change else {
+      println!("{}", serde_json::json!({ "found": false }));
+      std::process::exit(1);
+    };
+    let summary = transport::changes_summary(&shared, &config.base, &session, seq)
+      .map(|value| {
+        serde_json::json!({
+          "turn": value["turn"],
+          "total": value["total"],
+          "added": value["added"],
+          "deleted": value["deleted"],
+          "files": value["files"].as_array().map(Vec::len).unwrap_or(0),
+        })
+      })
+      .map_err(|error| serde_json::json!({ "error": error }))
+      .unwrap_or_else(|error| error);
+    let diff = transport::changes_diff(&shared, &config.base, &session, seq, 0)
+      .map(|value| {
+        serde_json::json!({
+          "kind": value["kind"],
+          "hunks": value["hunks"].as_array().map(Vec::len).unwrap_or(0),
+        })
+      })
+      .map_err(|error| serde_json::json!({ "error": error }))
+      .unwrap_or_else(|error| error);
+    println!(
+      "{}",
+      serde_json::json!({ "found": true, "seq": seq, "turn": turn, "summary": summary, "diff": diff })
+    );
+    return;
+  }
+
+  if let Some(index) = std::env::args().position(|arg| arg == "--settings-write-probe") {
+    let (Some(ns), Some(patch)) = (
+      std::env::args().nth(index + 1),
+      std::env::args().nth(index + 2),
+    ) else {
+      eprintln!("usage: dsh-rune --settings-write-probe <ns> <json-patch>");
+      std::process::exit(1);
+    };
+    let patch: serde_json::Value = match serde_json::from_str(&patch) {
+      Ok(value) => value,
+      Err(error) => {
+        eprintln!("invalid patch: {error}");
+        std::process::exit(1);
+      }
+    };
+    let config = diagnostic_config();
+    let connection = live_connection(config.clone());
+    let shared = connection.shared.clone();
+    let describe = transport::settings_describe(&shared, &config.base).unwrap_or_else(|error| {
+      eprintln!("{error}");
+      std::process::exit(1);
+    });
+    let revision = describe["namespaces"]
+      .as_array()
+      .into_iter()
+      .flatten()
+      .find(|namespace| namespace["ns"] == ns.as_str())
+      .map(|namespace| namespace["revision"].as_i64().unwrap_or_default())
+      .unwrap_or_default();
+    match transport::settings_update(&shared, &config.base, &ns, patch, revision) {
+      Ok(value) => println!(
+        "{}",
+        serde_json::json!({ "ns": value["ns"], "revision": value["revision"] })
+      ),
+      Err(error) => {
+        eprintln!("{error}");
+        std::process::exit(1);
+      }
+    }
+    return;
+  }
+
   if std::env::args().any(|arg| arg == "--settings-probe") {
     let config = diagnostic_config();
     let _connection = live_connection(config.clone());
@@ -664,6 +800,26 @@ fn main() {
       }),
       ("session", |s: &mut DshState| host::install_fixture(s)),
       ("live", |s: &mut DshState| host::install_live_fixture(s)),
+      ("changes", |s: &mut DshState| {
+        s.conn = Conn::Ready {
+          home: "/work/deepseek-harness".to_owned(),
+        };
+        s.sessions = host::fixture_sessions();
+        s.select("ses_alpha_fixture");
+        let (summary, diff) = host::fixture_changes();
+        s.changes = Some(summary);
+        s.changes_diff = Some(diff);
+        s.changes_selected = Some(0);
+        let key = format!("{}:ses_alpha_fixture", host::CHANGES_PLUGIN);
+        opencode_feature_panels::state::open_side_tab_for_session(
+          s,
+          "ses_alpha_fixture",
+          &key,
+          None,
+          false,
+          false,
+        );
+      }),
       ("settings", |s: &mut DshState| {
         s.conn = Conn::Ready {
           home: "/work/deepseek-harness".to_owned(),
@@ -672,6 +828,28 @@ fn main() {
         s.select("ses_alpha_fixture");
         s.settings = Some(host::fixture_settings());
         s.settings_selected = Some("agent-default-model".to_owned());
+        let key = format!("{}:ses_alpha_fixture", host::SETTINGS_PLUGIN);
+        opencode_feature_panels::state::open_side_tab_for_session(
+          s,
+          "ses_alpha_fixture",
+          &key,
+          None,
+          false,
+          false,
+        );
+      }),
+      ("settings-edit", |s: &mut DshState| {
+        s.conn = Conn::Ready {
+          home: "/work/deepseek-harness".to_owned(),
+        };
+        s.sessions = host::fixture_sessions();
+        s.select("ses_alpha_fixture");
+        s.settings = Some(host::fixture_settings());
+        s.settings_selected = Some("agent-default-model".to_owned());
+        s.settings_editing = true;
+        s.settings_edit = rune::TextEdit::new(
+          "{\n  \"provider\": \"deepseek\",\n  \"model\": \"deepseek-chat\"\n}",
+        );
         let key = format!("{}:ses_alpha_fixture", host::SETTINGS_PLUGIN);
         opencode_feature_panels::state::open_side_tab_for_session(
           s,

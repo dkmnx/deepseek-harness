@@ -739,3 +739,78 @@ fn kill_job_sends_the_fenced_request() {
   assert_eq!(body["payload"]["args"]["request"]["sessionId"], "ses_alpha");
   assert_eq!(body["payload"]["args"]["request"]["jobId"], "bash-1");
 }
+
+#[test]
+fn settings_update_sends_the_namespace_patch_and_revision() {
+  let (base, requests, _) = fake_api(1, true, Duration::ZERO, Duration::ZERO);
+  let shared = super::shared_for_test("dsh-auth=test");
+  super::settings_update(
+    &shared,
+    &base,
+    "connection",
+    json!({ "reconnect": false }),
+    2,
+  )
+  .expect("update");
+  let requests = requests.lock().unwrap();
+  let (_, _, body) = requests
+    .iter()
+    .find(|(path, _, _)| path == "/api/settings/update")
+    .expect("settings request");
+  let body: serde_json::Value = serde_json::from_str(body).unwrap();
+  assert_eq!(body["method"], "settings/update");
+  assert_eq!(body["payload"]["args"]["ns"], "connection");
+  assert_eq!(body["payload"]["args"]["patch"]["reconnect"], false);
+  assert_eq!(body["payload"]["args"]["expectedRevision"], 2);
+}
+
+#[test]
+fn select_model_sends_the_selection_for_the_session() {
+  let (base, requests, _) = fake_api(1, true, Duration::ZERO, Duration::ZERO);
+  let shared = super::shared_for_test("dsh-auth=test");
+  let value = super::select_model(
+    &shared,
+    &base,
+    "ses_alpha",
+    json!({ "provider": "deepseek", "model": "deepseek-chat" }),
+  )
+  .expect("select");
+  assert_eq!(value["selected"]["model"], "deepseek-chat");
+  let requests = requests.lock().unwrap();
+  let (_, _, body) = requests
+    .iter()
+    .find(|(path, _, _)| path == "/api/session/selectModel")
+    .expect("selectModel request");
+  let body: serde_json::Value = serde_json::from_str(body).unwrap();
+  assert_eq!(body["payload"]["args"]["request"]["sessionId"], "ses_alpha");
+  assert_eq!(body["payload"]["args"]["request"]["provider"], "deepseek");
+  assert_eq!(body["payload"]["args"]["request"]["model"], "deepseek-chat");
+}
+
+#[test]
+fn changes_routes_send_the_event_coordinates() {
+  let (base, requests, _) = fake_api(1, true, Duration::ZERO, Duration::ZERO);
+  let shared = super::shared_for_test("dsh-auth=test");
+  let summary = super::changes_summary(&shared, &base, "ses_alpha", 7).expect("summary");
+  assert_eq!(summary["total"], 1);
+  let diff = super::changes_diff(&shared, &base, "ses_alpha", 7, 0).expect("diff");
+  assert_eq!(diff["kind"], "text");
+  let requests = requests.lock().unwrap();
+  let path = |prefix: &str| {
+    requests
+      .iter()
+      .find(|(path, _, _)| path.starts_with(prefix))
+      .map(|(path, _, _)| path.clone())
+      .unwrap_or_else(|| panic!("no request for {prefix}"))
+  };
+  let summary_path = path("/api/changes.summary?");
+  assert!(
+    summary_path.contains("sessionId=ses_alpha"),
+    "{summary_path}"
+  );
+  assert!(summary_path.contains("seq=7"), "{summary_path}");
+  let diff_path = path("/api/changes.diff?");
+  assert!(diff_path.contains("sessionId=ses_alpha"), "{diff_path}");
+  assert!(diff_path.contains("seq=7"), "{diff_path}");
+  assert!(diff_path.contains("index=0"), "{diff_path}");
+}

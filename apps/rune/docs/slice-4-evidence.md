@@ -63,7 +63,7 @@ in **8.3 s**: `dist-exe/deepseek-harness-sdk-runtime-win-x64.exe` (288.8 MB), `-
 - `side` is a `rune::Tracked<SideState>`, so the panels crate's resolved-region cache invalidates when a tab is placed; a plain field left the first empty resolution cached and the strip at zero width.
 - Scene `subagents` asserts the tab, the panel body key, and the child row.
 
-`cargo test` now covers 77 cases (the added host tests pin tab placement, the resolved entry, job-row updates, the disconnected kill error, settings parsing, and the namespace selection).
+`cargo test` now covers 90 cases (the added host tests pin tab placement, the resolved entry, job-row updates, the disconnected kill error, settings parsing, the namespace selection, the JSON editor, and the model apply guard).
 
 ## Jobs panel
 
@@ -91,6 +91,37 @@ in **8.3 s**: `dist-exe/deepseek-harness-sdk-runtime-win-x64.exe` (288.8 MB), `-
   (`session-log-deepseek`, `agent-default-model`, `llm-deepseek`, `connection`, `ui-theme`, …).
 - Writing values (`settings/update`/`replace`/`mutate`) and model selection are the next part of
   this panel; the read-only view is deliberate until those editors land.
+
+## Settings editing and model selection
+
+- `settings/update` merges a JSON patch against the revision read from `describe`; the panel's Edit
+  action opens a JSON editor with Save and Cancel, a rejected patch renders the Host error beside a
+  Retry path, and a successful write applies the returned namespace view (new revision and value).
+- `agent-default-model` offers "Use for this session", which calls `session/selectModel` with that
+  namespace's provider/model (and `reasoningEffort` when present); the result surfaces as a notice
+  or an error.
+- Real host (temporary `DSH_HOME`): `--settings-write-probe shortcuts '{"stopSequenceMs":600}'`
+  returned `{"ns":"shortcuts","revision":1}` and the Host wrote the user patch layer
+  (`cordis.patch.yml`); `--settings-write-probe locale '{"locale":"en"}'` was refused by the Host with
+  `settings/rejected: Config field "locale" is not volatile`, which the panel shows verbatim.
+- Scene `settings-edit` asserts the editor, Save, and Cancel.
+
+## Changes panel
+
+- `workspace/changes` durable events are tracked per turn; the `dsh-changes` panel reads the latest
+  turn through the Host's authenticated GET routes (`/api/changes.summary?sessionId=…&seq=…` and
+  `/api/changes.diff?…&index=…`), lists changed files with `+/-` counts (or `binary`/`large`), and
+  renders the selected file's unified hunks.
+- Late replies are dropped when the Session changed; switching Sessions clears the summaries; a
+  missing event or a 404 renders the Host's message with a Retry action.
+- Fake host: summary/diff routes are asserted with the exact session/seq/index coordinates, and the
+  scene asserts the turn header, file rows, and hunk text.
+- Real host: the probe found a `workspace/changes` event in a stored Session and the Host answered
+  `no changes are recorded for that event` — summaries are memory-only, so an event from a previous
+  Host process has no summary. A live summary needs a completed turn in the same Host process, which
+  needs model credentials; none are configured here.
+- The diff is rendered as monospace text; the full `opencode-code-view` surface is not needed for
+  this read-only list and is deferred.
 
 ## Limits
 

@@ -69,8 +69,10 @@ try {
   $subagentsTree = Join-Path $Out "subagents-tree.json"
   $jobsTree = Join-Path $Out "jobs-tree.json"
   $settingsTree = Join-Path $Out "settings-tree.json"
+  $settingsEditTree = Join-Path $Out "settings-edit-tree.json"
+  $changesTree = Join-Path $Out "changes-tree.json"
   $script = Join-Path $Out "script.json"
-  Remove-Item $listPng, $listTree, $filteredTree, $sessionPng, $sessionTree, $authTree, $liveTree, $approvalTree, $questionTree, $toolsTree, $subagentsTree, $jobsTree, $settingsTree, $script -ErrorAction SilentlyContinue
+  Remove-Item $listPng, $listTree, $filteredTree, $sessionPng, $sessionTree, $authTree, $liveTree, $approvalTree, $questionTree, $toolsTree, $subagentsTree, $jobsTree, $settingsTree, $settingsEditTree, $changesTree, $script -ErrorAction SilentlyContinue
 
   cargo build --locked
   if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
@@ -89,7 +91,7 @@ try {
 
   $scenes = (& $exe --list-scenes) | Out-String
   if ($LASTEXITCODE -ne 0) { throw "list-scenes failed" }
-  foreach ($scene in @("list", "session", "live", "filtered", "auth", "tools", "subagents", "jobs", "settings", "approval", "question")) {
+  foreach ($scene in @("list", "session", "live", "filtered", "auth", "tools", "subagents", "jobs", "changes", "settings", "settings-edit", "approval", "question")) {
     if ($scenes -notmatch "(?m)^\s*$scene\s*$") { throw "scene '$scene' is not listed" }
   }
 
@@ -130,6 +132,14 @@ try {
   }
   if (-not $live.Roles.Contains("scroll-view")) { throw "live timeline scroll-view role missing" }
 
+  & $exe --tree $changesTree --scene changes
+  if ($LASTEXITCODE -ne 0) { throw "changes tree failed" }
+  $changes = Read-Tree $changesTree
+  if (-not ($changes.Texts | Where-Object { $_ -like "*Turn 2*" })) { throw "changes turn header missing" }
+  if (-not ($changes.Texts | Where-Object { $_ -like "*src/main.rs*" })) { throw "changed file row missing" }
+  if (-not ($changes.Texts | Where-Object { $_ -like "*+let jitter = true*" })) { throw "changed file diff missing" }
+  if (-not $changes.Keys.Contains("changes-diff")) { throw "changes diff panel missing" }
+
   & $exe --tree $settingsTree --scene settings
   if ($LASTEXITCODE -ne 0) { throw "settings tree failed" }
   $settings = Read-Tree $settingsTree
@@ -137,6 +147,14 @@ try {
   if (-not ($settings.Texts | Where-Object { $_ -like "*deepseek-chat*" })) { throw "settings value missing" }
   if (-not $settings.Keys.Contains("settings-ns-connection")) { throw "settings row missing" }
   if (-not $settings.Keys.Contains("settings-value")) { throw "settings value panel missing" }
+
+  & $exe --tree $settingsEditTree --scene settings-edit
+  if ($LASTEXITCODE -ne 0) { throw "settings-edit tree failed" }
+  $edit = Read-Tree $settingsEditTree
+  if (-not $edit.Keys.Contains("settings-edit")) { throw "settings editor missing" }
+  if (-not $edit.Keys.Contains("settings-save")) { throw "settings save action missing" }
+  if (-not $edit.Keys.Contains("settings-cancel")) { throw "settings cancel action missing" }
+  if (-not ($edit.Texts | Where-Object { $_ -like "*Save*" })) { throw "settings save label missing" }
 
   & $exe --tree $jobsTree --scene jobs
   if ($LASTEXITCODE -ne 0) { throw "jobs tree failed" }
@@ -185,7 +203,7 @@ try {
   & $exe --script $script --scene list
   if ($LASTEXITCODE -ne 0) { throw "script smoke failed" }
 
-  Write-Output "PASS rune-client: build, tests, list, filtered, timeline, live, composer, dock, subagents, jobs, settings, auth, accessibility"
+  Write-Output "PASS rune-client: build, tests, list, filtered, timeline, live, composer, dock, subagents, jobs, changes, settings, auth, accessibility"
   Write-Output "artifacts: $Out"
 }
 finally {

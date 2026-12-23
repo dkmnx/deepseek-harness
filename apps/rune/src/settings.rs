@@ -15,6 +15,16 @@ pub struct SettingsNamespace {
   pub user: Option<Value>,
 }
 
+/// Parses one namespace view from `settings/describe` or a write reply.
+pub fn parse_namespace(value: &Value) -> Option<SettingsNamespace> {
+  Some(SettingsNamespace {
+    ns: value["ns"].as_str()?.to_owned(),
+    revision: value["revision"].as_i64().unwrap_or_default(),
+    value: value["value"].clone(),
+    user: value.get("user").filter(|user| !user.is_null()).cloned(),
+  })
+}
+
 /// One `settings/describe` reply.
 #[derive(Clone, Debug)]
 pub struct Settings {

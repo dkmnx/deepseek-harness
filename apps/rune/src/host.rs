@@ -1,6 +1,6 @@
 //! DSH host state, transport events, and the reused `session-view` contract.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -11,7 +11,7 @@ use opencode_feature_panels::{
   SideState,
 };
 use opencode_kit::model::{Attachment, Pending, Transcript};
-use rune::TextEdit;
+use rune::{TextEdit, TextStyle, text_input};
 use rune_knobs::Knobs;
 use serde_json::Value;
 use session_view::composer::ComposerHost;
@@ -21,6 +21,7 @@ use session_view::{TimelineHost, ViewState};
 
 use crate::NOW_MS_BASE;
 use crate::assistant_stream::{Action, LiveTail};
+use crate::changes::{self, ChangesSummary, FileDiff};
 use crate::interaction::{self, Interaction};
 use crate::job::{self, JobRow};
 use crate::model::adapter::{self, SESSION_ID, fixture_transcript};
@@ -36,6 +37,8 @@ pub const SUBAGENTS_PLUGIN: &str = "dsh-subagents";
 pub const JOBS_PLUGIN: &str = "dsh-jobs";
 /// Panel plugin id for the DSH settings list.
 pub const SETTINGS_PLUGIN: &str = "dsh-settings";
+/// Panel plugin id for the DSH workspace-changes list.
+pub const CHANGES_PLUGIN: &str = "dsh-changes";
 
 /// Connection state shown in the shell.
 #[derive(Debug, Default)]
@@ -216,6 +219,27 @@ pub struct DshState {
   pub(crate) settings_selected: Option<String>,
   pub(crate) settings_tx: Sender<Result<Value, transport::RpcError>>,
   pub(crate) settings_rx: Receiver<Result<Value, transport::RpcError>>,
+  pub(crate) settings_edit: TextEdit,
+  pub(crate) settings_editing: bool,
+  pub(crate) settings_write_tx: Sender<Result<Value, transport::RpcError>>,
+  pub(crate) settings_write_rx: Receiver<Result<Value, transport::RpcError>>,
+  pub(crate) model_tx: Sender<Result<Value, transport::RpcError>>,
+  pub(crate) model_rx: Receiver<Result<Value, transport::RpcError>>,
+  pub(crate) settings_notice: String,
+  /// Turn -> sequence of each `workspace/changes` event seen in the log.
+  pub(crate) changes_events: BTreeMap<i64, u64>,
+  pub(crate) changes: Option<ChangesSummary>,
+  pub(crate) changes_selected: Option<usize>,
+  pub(crate) changes_diff: Option<FileDiff>,
+  pub(crate) changes_error: String,
+  pub(crate) changes_summary_tx: Sender<Result<Value, String>>,
+  pub(crate) changes_summary_rx: Receiver<Result<Value, String>>,
+  pub(crate) changes_diff_tx: Sender<Result<Value, String>>,
+  pub(crate) changes_diff_rx: Receiver<Result<Value, String>>,
+  /// Session whose summary was requested, to drop a late reply after a switch.
+  pub(crate) changes_summary_for: Option<String>,
+  /// Session and file whose comparison was requested.
+  pub(crate) changes_diff_for: Option<(String, usize)>,
 }
 
 /// Whether this run renders headlessly (snap/tree/script/frames/trace).
@@ -234,6 +258,10 @@ impl DshState {
     let (cancel_tx, cancel_rx) = channel();
     let (jobs_tx, jobs_rx) = channel();
     let (settings_tx, settings_rx) = channel();
+    let (settings_write_tx, settings_write_rx) = channel();
+    let (model_tx, model_rx) = channel();
+    let (changes_summary_tx, changes_summary_rx) = channel();
+    let (changes_diff_tx, changes_diff_rx) = channel();
     Self {
       conn: Conn::Disconnected,
       last_error: String::new(),
@@ -295,6 +323,24 @@ impl DshState {
       settings_selected: None,
       settings_tx,
       settings_rx,
+      settings_edit: TextEdit::new(""),
+      settings_editing: false,
+      settings_write_tx,
+      settings_write_rx,
+      model_tx,
+      model_rx,
+      settings_notice: String::new(),
+      changes_events: BTreeMap::new(),
+      changes: None,
+      changes_selected: None,
+      changes_diff: None,
+      changes_error: String::new(),
+      changes_summary_tx,
+      changes_summary_rx,
+      changes_diff_tx,
+      changes_diff_rx,
+      changes_summary_for: None,
+      changes_diff_for: None,
     }
   }
 
@@ -374,6 +420,11 @@ impl DshState {
     self.jobs_stream = None;
     self.jobs_error.clear();
     self.jobs_tab_session = None;
+    self.changes_events.clear();
+    self.changes = None;
+    self.changes_selected = None;
+    self.changes_diff = None;
+    self.changes_error.clear();
     self.open_follow(None);
     self.open_subagents_tab(session_id);
   }
@@ -528,6 +579,9 @@ impl DshState {
       transcript.live.record_step(turn, step, &id);
     }
     transcript.cursor = seq;
+    if kind == "workspace/changes" && turn > 0 {
+      self.changes_events.insert(turn as i64, seq);
+    }
     true
   }
 
@@ -1112,6 +1166,276 @@ impl DshState {
     }
   }
 
+  /// Starts editing the selected namespace's value as JSON.
+  pub fn begin_settings_edit(&mut self) {
+    let Some(namespace) = self.selected_settings() else {
+      return;
+    };
+    self.settings_edit = TextEdit::new(settings::pretty(&namespace.value));
+    self.settings_editing = true;
+    self.settings_error.clear();
+  }
+
+  /// Leaves the editor without writing.
+  pub fn cancel_settings_edit(&mut self) {
+    self.settings_editing = false;
+    self.settings_error.clear();
+  }
+
+  /// Writes the edited JSON as one `settings/update` patch.
+  pub fn save_settings_edit(&mut self) {
+    let Some(namespace) = self.selected_settings() else {
+      return;
+    };
+    let text = self.settings_edit.text.trim();
+    let patch = match serde_json::from_str::<Value>(text) {
+      Ok(value) if value.is_object() => value,
+      Ok(_) => {
+        self.settings_error = "settings must be a JSON object".to_owned();
+        return;
+      }
+      Err(error) => {
+        self.settings_error = format!("invalid JSON: {error}");
+        return;
+      }
+    };
+    let (Some(config), Some(shared)) = (self.config.clone(), self.shared.clone()) else {
+      self.settings_error = "not connected".to_owned();
+      return;
+    };
+    let tx = self.settings_write_tx.clone();
+    let wake = self.wake.clone();
+    let ns = namespace.ns.clone();
+    let revision = namespace.revision;
+    self.settings_error.clear();
+    thread::spawn(move || {
+      let result = transport::settings_update(&shared, &config.base, &ns, patch, revision);
+      let _ = tx.send(result);
+      if let Some(wake) = wake {
+        (wake)();
+      }
+    });
+  }
+
+  /// Applies the selected model namespace to the selected Session.
+  pub fn apply_default_model(&mut self) {
+    let Some(namespace) = self.settings.as_ref().and_then(|settings| {
+      settings
+        .namespaces
+        .iter()
+        .find(|ns| ns.ns == "agent-default-model")
+    }) else {
+      self.settings_error = "no agent-default-model namespace".to_owned();
+      return;
+    };
+    let (Some(provider), Some(model)) = (
+      namespace.value["provider"].as_str(),
+      namespace.value["model"].as_str(),
+    ) else {
+      self.settings_error = "the model namespace names no provider and model".to_owned();
+      return;
+    };
+    let Some(session) = self.selected.clone() else {
+      self.settings_error = "select a session first".to_owned();
+      return;
+    };
+    let (Some(config), Some(shared)) = (self.config.clone(), self.shared.clone()) else {
+      self.settings_error = "not connected".to_owned();
+      return;
+    };
+    let mut selection = serde_json::json!({ "provider": provider, "model": model });
+    if let Some(effort) = namespace.value["reasoningEffort"].as_str() {
+      selection["reasoningEffort"] = serde_json::json!(effort);
+    }
+    let label = format!("{provider}/{model}");
+    let tx = self.model_tx.clone();
+    let wake = self.wake.clone();
+    self.settings_error.clear();
+    thread::spawn(move || {
+      let result = transport::select_model(&shared, &config.base, &session, selection);
+      let _ = tx.send(result);
+      if let Some(wake) = wake {
+        (wake)();
+      }
+    });
+    self.settings_notice = format!("applying {label}");
+  }
+
+  /// The currently selected settings namespace.
+  fn selected_settings(&self) -> Option<&settings::SettingsNamespace> {
+    self.settings.as_ref().and_then(|settings| {
+      settings
+        .namespaces
+        .iter()
+        .find(|ns| Some(ns.ns.as_str()) == self.settings_selected.as_deref())
+    })
+  }
+
+  /// Applies one namespace view returned by a write.
+  fn apply_settings_namespace(&mut self, value: &Value) -> bool {
+    let Some(namespace) = settings::parse_namespace(value) else {
+      return false;
+    };
+    let Some(settings) = &mut self.settings else {
+      return false;
+    };
+    match settings
+      .namespaces
+      .iter_mut()
+      .find(|entry| entry.ns == namespace.ns)
+    {
+      Some(entry) => *entry = namespace,
+      None => settings.namespaces.push(namespace),
+    }
+    true
+  }
+
+  /// Opens the Changes tab and loads the latest summarized turn.
+  pub fn open_changes_panel(&mut self) {
+    let Some(session) = self.selected.clone() else {
+      self.changes_error = "select a session first".to_owned();
+      return;
+    };
+    let key = format!("{CHANGES_PLUGIN}:{session}");
+    opencode_feature_panels::state::open_side_tab_for_session(
+      self, &session, &key, None, false, false,
+    );
+    self.refresh_changes();
+  }
+
+  /// Re-reads the latest summarized turn's changed files.
+  pub fn refresh_changes(&mut self) {
+    let Some((_, seq)) = self.latest_change() else {
+      self.changes_error = "no workspace changes in this session".to_owned();
+      return;
+    };
+    let (Some(session), Some(config), Some(shared)) = (
+      self.selected.clone(),
+      self.config.clone(),
+      self.shared.clone(),
+    ) else {
+      self.changes_error = "not connected".to_owned();
+      return;
+    };
+    let tx = self.changes_summary_tx.clone();
+    let wake = self.wake.clone();
+    self.changes_error.clear();
+    self.changes_summary_for = Some(session.clone());
+    self.changes_selected = None;
+    self.changes_diff = None;
+    thread::spawn(move || {
+      let result = transport::changes_summary(&shared, &config.base, &session, seq);
+      let _ = tx.send(result);
+      if let Some(wake) = wake {
+        (wake)();
+      }
+    });
+  }
+
+  /// Reads the comparison for one listed file.
+  pub fn select_change(&mut self, index: usize) {
+    let Some((_, seq)) = self.latest_change() else {
+      return;
+    };
+    let (Some(session), Some(config), Some(shared)) = (
+      self.selected.clone(),
+      self.config.clone(),
+      self.shared.clone(),
+    ) else {
+      self.changes_error = "not connected".to_owned();
+      return;
+    };
+    let tx = self.changes_diff_tx.clone();
+    let wake = self.wake.clone();
+    self.changes_selected = Some(index);
+    self.changes_diff = None;
+    self.changes_error.clear();
+    self.changes_diff_for = Some((session.clone(), index));
+    thread::spawn(move || {
+      let result = transport::changes_diff(&shared, &config.base, &session, seq, index);
+      let _ = tx.send(result);
+      if let Some(wake) = wake {
+        (wake)();
+      }
+    });
+  }
+
+  /// The highest summarized turn and its event sequence.
+  fn latest_change(&self) -> Option<(i64, u64)> {
+    self
+      .changes_events
+      .iter()
+      .next_back()
+      .map(|(turn, seq)| (*turn, *seq))
+  }
+
+  /// Applies one `changes.summary` reply.
+  fn apply_changes_summary(&mut self, value: &Value) -> bool {
+    let Some(summary) = changes::parse_summary(value) else {
+      self.changes_error = "the host returned no change summary".to_owned();
+      return false;
+    };
+    self.changes = Some(summary);
+    self.changes_selected = None;
+    self.changes_diff = None;
+    self.changes_error.clear();
+    true
+  }
+
+  /// Applies one `changes.diff` reply.
+  fn apply_changes_diff(&mut self, value: &Value) -> bool {
+    let Some(diff) = changes::parse_diff(value) else {
+      self.changes_error = "the host returned no comparison".to_owned();
+      return false;
+    };
+    self.changes_diff = Some(diff);
+    self.changes_error.clear();
+    true
+  }
+
+  /// Drains the change summary and comparison reads; returns whether anything changed.
+  fn poll_changes(&mut self) -> bool {
+    let mut changed = false;
+    while let Ok(result) = self.changes_summary_rx.try_recv() {
+      changed = true;
+      let wanted = self.changes_summary_for.clone();
+      match result {
+        Ok(value) => {
+          if wanted.is_some() && wanted.as_deref() == self.selected.as_deref() {
+            self.apply_changes_summary(&value);
+          }
+        }
+        Err(error) => {
+          if wanted.is_some() && wanted.as_deref() == self.selected.as_deref() {
+            self.changes_error = error;
+          }
+        }
+      }
+    }
+    while let Ok(result) = self.changes_diff_rx.try_recv() {
+      changed = true;
+      let wanted = self.changes_diff_for.clone();
+      let current = self
+        .selected
+        .as_ref()
+        .zip(self.changes_selected)
+        .map(|(session, index)| (session.clone(), index));
+      match result {
+        Ok(value) => {
+          if wanted == current {
+            self.apply_changes_diff(&value);
+          }
+        }
+        Err(error) => {
+          if wanted == current {
+            self.changes_error = error;
+          }
+        }
+      }
+    }
+    changed
+  }
+
   /// Drains the settings read; returns whether anything changed.
   fn poll_settings(&mut self) -> bool {
     let Ok(result) = self.settings_rx.try_recv() else {
@@ -1126,12 +1450,46 @@ impl DshState {
     true
   }
 
+  /// Drains settings writes and model selections; returns whether anything changed.
+  fn poll_settings_writes(&mut self) -> bool {
+    let mut changed = false;
+    while let Ok(result) = self.settings_write_rx.try_recv() {
+      changed = true;
+      match result {
+        Ok(value) => {
+          self.apply_settings_namespace(&value);
+          self.settings_editing = false;
+          self.settings_error.clear();
+          self.settings_notice = "settings saved".to_owned();
+        }
+        Err(error) => self.settings_error = error.to_string(),
+      }
+    }
+    while let Ok(result) = self.model_rx.try_recv() {
+      changed = true;
+      match result {
+        Ok(value) => {
+          let selected = value["selected"].clone();
+          self.settings_notice = format!(
+            "model set to {}",
+            selected["model"].as_str().unwrap_or_default()
+          );
+          self.settings_error.clear();
+        }
+        Err(error) => self.settings_error = error.to_string(),
+      }
+    }
+    changed
+  }
+
   /// Drains transport, follow, and search events; returns whether anything changed.
   pub(crate) fn poll_network(&mut self) -> bool {
     let mut changed = false;
     changed |= self.poll_composer();
     changed |= self.poll_jobs();
     changed |= self.poll_settings();
+    changed |= self.poll_settings_writes();
+    changed |= self.poll_changes();
 
     if let Some(rx) = &self.sidecar_rx
       && let Ok(result) = rx.try_recv()
@@ -1323,6 +1681,52 @@ pub fn connection_config() -> (String, Option<String>) {
     std::env::var("DSH_TOKEN").ok()
   };
   (base, token)
+}
+
+/// Deterministic workspace changes for the `changes` scene.
+pub fn fixture_changes() -> (ChangesSummary, FileDiff) {
+  let summary = ChangesSummary {
+    turn: 2,
+    cwd: "/work/deepseek-harness".to_owned(),
+    total: 2,
+    added: 4,
+    deleted: 1,
+    files: vec![
+      crate::changes::ChangedFile {
+        path: "src/main.rs".to_owned(),
+        display: "src/main.rs".to_owned(),
+        added: 4,
+        deleted: 1,
+        binary: false,
+        oversized: false,
+      },
+      crate::changes::ChangedFile {
+        path: "assets/logo.png".to_owned(),
+        display: "assets/logo.png".to_owned(),
+        added: 0,
+        deleted: 0,
+        binary: true,
+        oversized: false,
+      },
+    ],
+  };
+  let diff = FileDiff::Text {
+    before: true,
+    after: true,
+    coarse: false,
+    hunks: vec![crate::changes::Hunk {
+      old_start: 1,
+      old_lines: 1,
+      new_start: 1,
+      new_lines: 2,
+      lines: vec![
+        "-let retry = 3;".to_owned(),
+        "+let retry = 5;".to_owned(),
+        "+let jitter = true;".to_owned(),
+      ],
+    }],
+  };
+  (summary, diff)
 }
 
 /// Deterministic settings for the `settings` scene.
@@ -1644,6 +2048,64 @@ impl DockHost for DshState {
 }
 
 impl DshState {
+  /// Renders the latest summarized turn and the selected file's comparison.
+  fn render_changes(&self, p: &Pal, ctx: &PanelViewCtx<'_>) -> rune::El {
+    let mut list = rune::col()
+      .key(format!("dsh-changes-{}", ctx.tab.id))
+      .w_full()
+      .gap(4.0)
+      .padding(8.0);
+    if !self.changes_error.is_empty() {
+      list = list
+        .child(rune::text(self.changes_error.clone()).color(p.danger))
+        .child(
+          rune::row()
+            .key("changes-refresh")
+            .radius(6.0)
+            .px(6.0)
+            .center_y()
+            .on_press(|s: &mut DshState| s.refresh_changes())
+            .child(rune::text("Retry").color(p.text)),
+        );
+      return list;
+    }
+    let Some(summary) = &self.changes else {
+      return list.child(rune::text("Loading changes…").color(p.muted));
+    };
+    list = list
+      .child(rune::text(format!(
+        "Turn {} · +{} -{} · {} files",
+        summary.turn, summary.added, summary.deleted, summary.total
+      )))
+      .child(rune::text(summary.cwd.clone()).color(p.faint));
+    for (index, file) in summary.files.iter().enumerate() {
+      let selected = self.changes_selected == Some(index);
+      list = list.child(
+        rune::row()
+          .key(format!("changes-file-{}", file.path))
+          .w_full()
+          .radius(6.0)
+          .px(8.0)
+          .py(4.0)
+          .gap(6.0)
+          .center_y()
+          .on_press(move |s: &mut DshState| s.select_change(index))
+          .child(rune::text(file.display.clone()).color(if selected { p.text } else { p.muted }))
+          .child(rune::text(file.counts()).color(p.faint)),
+      );
+    }
+    if let Some(diff) = &self.changes_diff {
+      list = list.child(
+        rune::col()
+          .key("changes-diff")
+          .w_full()
+          .padding(6.0)
+          .child(rune::text(diff.text(4000)).color(p.muted)),
+      );
+    }
+    list
+  }
+
   /// Renders the settings namespace list and the selected namespace value.
   fn render_settings(&self, p: &Pal, ctx: &PanelViewCtx<'_>) -> rune::El {
     let mut list = rune::col()
@@ -1683,7 +2145,11 @@ impl DshState {
           .py(4.0)
           .gap(6.0)
           .center_y()
-          .on_press(move |s: &mut DshState| s.settings_selected = Some(id.clone()))
+          .on_press(move |s: &mut DshState| {
+            s.settings_selected = Some(id.clone());
+            s.settings_editing = false;
+            s.settings_error.clear();
+          })
           .child(rune::text(namespace.ns.clone()).color(if selected { p.text } else { p.muted }))
           .child(rune::text(format!("rev {}", namespace.revision)).color(p.faint))
           .children(
@@ -1694,23 +2160,81 @@ impl DshState {
           ),
       );
     }
-    if let Some(selected) = self.settings.as_ref().and_then(|settings| {
-      settings
-        .namespaces
-        .iter()
-        .find(|ns| Some(ns.ns.as_str()) == self.settings_selected.as_deref())
-    }) {
+    let Some(selected) = self.selected_settings() else {
+      return list;
+    };
+    if self.settings_editing {
+      list = list
+        .child(
+          text_input(&self.settings_edit, TextStyle::new(11.0, 400.0))
+            .key("settings-edit")
+            .label("Settings JSON")
+            .on_edit(|s: &mut DshState| &mut s.settings_edit),
+        )
+        .child(
+          rune::row()
+            .key("settings-actions")
+            .gap(8.0)
+            .center_y()
+            .child(
+              rune::row()
+                .key("settings-save")
+                .radius(6.0)
+                .px(6.0)
+                .center_y()
+                .on_press(|s: &mut DshState| s.save_settings_edit())
+                .child(rune::text("Save").color(p.text)),
+            )
+            .child(
+              rune::row()
+                .key("settings-cancel")
+                .radius(6.0)
+                .px(6.0)
+                .center_y()
+                .on_press(|s: &mut DshState| s.cancel_settings_edit())
+                .child(rune::text("Cancel").color(p.muted)),
+            ),
+        );
+    } else {
       let mut value = settings::pretty(&selected.value);
       if value.len() > 4000 {
         value.truncate(4000);
       }
-      list = list.child(
-        rune::col()
-          .key("settings-value")
-          .w_full()
-          .padding(6.0)
-          .child(rune::text(value).color(p.muted)),
-      );
+      list = list
+        .child(
+          rune::col()
+            .key("settings-value")
+            .w_full()
+            .padding(6.0)
+            .child(rune::text(value).color(p.muted)),
+        )
+        .child(
+          rune::row()
+            .key("settings-actions")
+            .gap(8.0)
+            .center_y()
+            .child(
+              rune::row()
+                .key("settings-edit-button")
+                .radius(6.0)
+                .px(6.0)
+                .center_y()
+                .on_press(|s: &mut DshState| s.begin_settings_edit())
+                .child(rune::text("Edit").color(p.text)),
+            )
+            .children((selected.ns == "agent-default-model").then(|| {
+              rune::row()
+                .key("settings-apply-model")
+                .radius(6.0)
+                .px(6.0)
+                .center_y()
+                .on_press(|s: &mut DshState| s.apply_default_model())
+                .child(rune::text("Use for this session").color(p.text))
+            })),
+        );
+    }
+    if !self.settings_notice.is_empty() {
+      list = list.child(rune::text(self.settings_notice.clone()).color(p.muted));
     }
     list
   }
@@ -1796,6 +2320,7 @@ impl PanelsHost for DshState {
 
   fn panel_providers(&self) -> Vec<PanelRegistration> {
     vec![
+      PanelRegistration::new(CHANGES_PLUGIN, 10, SessionPane::Side, false),
       PanelRegistration::new(SETTINGS_PLUGIN, 20, SessionPane::Side, false),
       PanelRegistration::new(JOBS_PLUGIN, 30, SessionPane::Side, false),
       PanelRegistration::new(SUBAGENTS_PLUGIN, 40, SessionPane::Side, false),
@@ -1804,6 +2329,15 @@ impl PanelsHost for DshState {
 
   fn panel_list(&self, ctx: &PanelSessionCtx<'_>) -> Vec<PanelTabDesc> {
     match ctx.plugin {
+      CHANGES_PLUGIN => {
+        let mut tab = PanelTabDesc::new(ctx.session_id, "Changes");
+        tab.badge = self
+          .changes
+          .as_ref()
+          .map(|summary| summary.total.to_string());
+        tab.fallback = true;
+        vec![tab]
+      }
       SETTINGS_PLUGIN => {
         let mut tab = PanelTabDesc::new(ctx.session_id, "Settings");
         tab.badge = self
@@ -1842,6 +2376,9 @@ impl PanelsHost for DshState {
   }
 
   fn panel_render(&self, p: &Pal, ctx: &PanelViewCtx<'_>) -> rune::El {
+    if ctx.plugin == CHANGES_PLUGIN {
+      return self.render_changes(p, ctx);
+    }
     if ctx.plugin == SETTINGS_PLUGIN {
       return self.render_settings(p, ctx);
     }
@@ -3002,6 +3539,121 @@ mod tests {
     pump_until(&mut state, |state| state.composer_attachments().len() == 2);
     assert_eq!(state.composer_uploading().len(), 0);
   }
+  #[test]
+  fn workspace_changes_events_are_tracked() {
+    let mut state = state();
+    let session = session(&state);
+    let event = json!({
+      "seq": 5,
+      "time": NOW_MS_BASE,
+      "type": "workspace/changes",
+      "data": { "turn": 2 },
+    });
+    state.apply_durable(&session, event);
+    assert_eq!(state.changes_events.get(&2), Some(&5));
+  }
+
+  #[test]
+  fn changes_summary_and_diff_parse_into_the_panel_state() {
+    let mut state = state();
+    let summary = json!({
+      "turn": 2,
+      "cwd": "/work",
+      "total": 1,
+      "added": 3,
+      "deleted": 1,
+      "files": [{ "path": "src/main.rs", "display": "src/main.rs", "added": 3, "deleted": 1 }],
+    });
+    assert!(state.apply_changes_summary(&summary));
+    assert_eq!(state.changes.as_ref().expect("summary").files.len(), 1);
+    let diff = json!({
+      "kind": "text",
+      "path": "src/main.rs",
+      "display": "src/main.rs",
+      "before": true,
+      "after": true,
+      "coarse": false,
+      "hunks": [{ "oldStart": 1, "oldLines": 1, "newStart": 1, "newLines": 1, "lines": ["-a", "+b"] }],
+    });
+    assert!(state.apply_changes_diff(&diff));
+    let text = state.changes_diff.as_ref().expect("diff").text(1000);
+    assert!(text.contains("+b"), "{text}");
+  }
+
+  #[test]
+  fn refresh_changes_without_events_reports_the_error() {
+    let mut state = state();
+    state.refresh_changes();
+    assert!(state.changes_error.contains("no workspace changes"));
+  }
+
+  #[test]
+  fn begin_settings_edit_fills_the_namespace_value() {
+    let mut state = ready_state();
+    state.settings = Some(fixture_settings());
+    state.settings_selected = Some("agent-default-model".to_owned());
+    state.begin_settings_edit();
+    assert!(state.settings_editing);
+    assert!(
+      state.settings_edit.text.contains("deepseek-chat"),
+      "{}",
+      state.settings_edit.text
+    );
+  }
+
+  #[test]
+  fn save_settings_edit_rejects_invalid_json() {
+    let mut state = ready_state();
+    state.settings = Some(fixture_settings());
+    state.settings_selected = Some("agent-default-model".to_owned());
+    state.begin_settings_edit();
+    state.settings_edit.text = "{".to_owned();
+    state.save_settings_edit();
+    assert!(state.settings_error.contains("invalid JSON"));
+    assert!(state.settings_editing);
+  }
+
+  #[test]
+  fn save_settings_edit_without_a_connection_reports_the_error() {
+    let mut state = state();
+    state.settings = Some(fixture_settings());
+    state.settings_selected = Some("agent-default-model".to_owned());
+    state.begin_settings_edit();
+    state.save_settings_edit();
+    assert!(state.settings_error.contains("not connected"));
+  }
+
+  #[test]
+  fn apply_settings_namespace_updates_the_entry() {
+    let mut state = ready_state();
+    state.settings = Some(fixture_settings());
+    let value = json!({
+      "ns": "agent-default-model",
+      "revision": 9,
+      "value": { "provider": "deepseek", "model": "deepseek-reasoner" },
+      "user": { "model": "deepseek-reasoner" },
+    });
+    assert!(state.apply_settings_namespace(&value));
+    let entry = state
+      .settings
+      .as_ref()
+      .expect("settings")
+      .namespaces
+      .iter()
+      .find(|ns| ns.ns == "agent-default-model")
+      .expect("entry");
+    assert_eq!(entry.revision, 9);
+    assert_eq!(entry.value["model"], "deepseek-reasoner");
+  }
+
+  #[test]
+  fn apply_default_model_without_a_connection_reports_the_error() {
+    let mut state = state();
+    state.settings = Some(fixture_settings());
+    state.apply_default_model();
+    assert!(state.settings_error.contains("not connected"));
+  }
+
   #[test]
   fn settings_reply_loads_namespaces() {
     let mut state = ready_state();
