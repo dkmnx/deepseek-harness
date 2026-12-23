@@ -39,6 +39,8 @@ pub enum Conn {
   AuthRequired(String),
   /// The trust fence refused this source; the worker stopped.
   Refused(String),
+  /// The bundled sidecar could not start.
+  Failed(String),
 }
 
 impl Conn {
@@ -50,6 +52,7 @@ impl Conn {
       Self::Ready { .. } => "Connected",
       Self::AuthRequired(_) => "Token required",
       Self::Refused(_) => "Source refused",
+      Self::Failed(_) => "Host failed",
     }
   }
 }
@@ -129,6 +132,11 @@ pub struct DshState {
   pub(crate) follow: Option<Follow>,
   /// Shell repaint signal, handed to every follow worker.
   pub(crate) wake: Option<rune::Waker>,
+  /// Bundled `dsh web` sidecar started when no host was provisioned.
+  pub(crate) sidecar: Option<crate::sidecar::Sidecar>,
+  pub(crate) sidecar_rx: Option<Receiver<crate::sidecar::StartupResult>>,
+  /// Whether the current generation delivered a session list.
+  pub(crate) sessions_loaded: bool,
   /// Reopen attempts since the stream last delivered something.
   pub(crate) reopen_attempts: u32,
   /// Follow-stream failure shown beside the connection status.
@@ -206,6 +214,9 @@ impl DshState {
       transcripts: HashMap::new(),
       follow: None,
       wake: None,
+      sidecar: None,
+      sidecar_rx: None,
+      sessions_loaded: false,
       reopen_attempts: 0,
       follow_error: String::new(),
       drafts: HashMap::new(),
@@ -255,7 +266,7 @@ impl DshState {
     let mut state = Self::offline();
     state.conn = if headless {
       Conn::Disconnected
-    } else if pending.is_some() {
+    } else if pending.is_some() || crate::sidecar::locate().is_some() {
       Conn::Connecting
     } else {
       Conn::AuthRequired("set DSH_TOKEN or pass --token-stdin".to_owned())
@@ -276,7 +287,20 @@ impl DshState {
       let connection = transport::spawn(config, wake);
       self.events = Some(connection.events);
       self.shared = Some(connection.shared);
+      return;
     }
+    // No host was provisioned, so start the bundled sidecar and wait for its startup line.
+    if let Some(path) = crate::sidecar::locate() {
+      self.start_sidecar(path);
+    }
+  }
+
+  /// Starts the sidecar at `path` and keeps its handle for shutdown.
+  pub(crate) fn start_sidecar(&mut self, path: PathBuf) {
+    let (sidecar, rx) = crate::sidecar::spawn(&path);
+    self.sidecar = Some(sidecar);
+    self.sidecar_rx = Some(rx);
+    self.conn = Conn::Connecting;
   }
 
   /// Selects a Session and opens its follow stream.
@@ -876,6 +900,31 @@ impl DshState {
   pub(crate) fn poll_network(&mut self) -> bool {
     let mut changed = false;
     changed |= self.poll_composer();
+
+    if let Some(rx) = &self.sidecar_rx
+      && let Ok(result) = rx.try_recv()
+    {
+      self.sidecar_rx = None;
+      changed = true;
+      match result {
+        Ok(startup) => {
+          let base = startup.base.clone();
+          let token = startup.token.clone();
+          // Keep the token in the OS credential store, keyed by origin, off the render thread.
+          thread::spawn(move || crate::sidecar::store_token(&startup));
+          if let Some(wake) = self.wake.clone() {
+            let config = Config { base, token };
+            self.config = Some(config.clone());
+            let connection = transport::spawn(config, wake);
+            self.events = Some(connection.events);
+            self.shared = Some(connection.shared);
+            self.conn = Conn::Connecting;
+          }
+        }
+        Err(message) => self.conn = Conn::Failed(message),
+      }
+    }
+
     let events = self.events.take();
     if let Some(events) = &events {
       while let Ok(event) = events.try_recv() {
@@ -936,6 +985,7 @@ impl DshState {
       Event::Sessions(sessions) => {
         self.last_error.clear();
         self.sessions = sessions;
+        self.sessions_loaded = true;
       }
       Event::Waterfall {
         event,

@@ -13,6 +13,7 @@ mod interaction;
 mod model;
 mod p0_apis;
 mod session;
+mod sidecar;
 #[cfg(test)]
 mod test_host;
 mod transport;
@@ -114,7 +115,9 @@ fn status(s: &DshState, p: &Pal) -> El {
     s.follow_error.clone()
   } else {
     match &s.conn {
-      Conn::AuthRequired(message) | Conn::Refused(message) => message.clone(),
+      Conn::AuthRequired(message) | Conn::Refused(message) | Conn::Failed(message) => {
+        message.clone()
+      }
       Conn::Ready { home } if !s.last_error.is_empty() => s.last_error.clone(),
       Conn::Ready { home } => home.clone(),
       Conn::Connecting => {
@@ -336,6 +339,54 @@ fn diagnostic_config() -> transport::Config {
 }
 
 fn main() {
+  if let Some(index) = std::env::args().position(|arg| arg == "--sidecar-probe") {
+    let explicit = std::env::args().nth(index + 1);
+    let Some(path) = explicit
+      .map(std::path::PathBuf::from)
+      .or_else(sidecar::locate)
+    else {
+      eprintln!("usage: dsh-rune --sidecar-probe [<path-to-sidecar>]");
+      std::process::exit(1);
+    };
+    let mut state = host::DshState::offline();
+    state.wake = Some(std::sync::Arc::new(|| {}));
+    state.start_sidecar(path);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    while std::time::Instant::now() < deadline {
+      state.poll_network();
+      if state.sessions_loaded
+        || matches!(
+          state.conn,
+          Conn::AuthRequired(_) | Conn::Refused(_) | Conn::Failed(_)
+        )
+      {
+        break;
+      }
+      std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    let loaded = state.sessions_loaded;
+    let failure = match &state.conn {
+      Conn::Failed(message) | Conn::Refused(message) | Conn::AuthRequired(message) => {
+        message.clone()
+      }
+      _ => state.last_error.clone(),
+    };
+    println!(
+      "{}",
+      serde_json::json!({
+        "sessionsLoaded": loaded,
+        "sessions": state.sessions.len(),
+        "conn": state.conn.label(),
+        "error": if loaded { String::new() } else { failure },
+      })
+    );
+    drop(state);
+    if !loaded {
+      std::process::exit(1);
+    }
+    return;
+  }
+
   if let Some(index) = std::env::args().position(|arg| arg == "--create") {
     let Some(cwd) = std::env::args().nth(index + 1) else {
       eprintln!("usage: dsh-rune --create <cwd>");
