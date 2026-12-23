@@ -9,9 +9,12 @@ use session_view::palette::Pal;
 
 mod assistant_stream;
 mod host;
+mod interaction;
 mod model;
 mod p0_apis;
 mod session;
+#[cfg(test)]
+mod test_host;
 mod transport;
 
 /// Fixed wall-clock base so headless snapshots are deterministic.
@@ -26,8 +29,36 @@ fn setup(s: &mut DshState, waker: Waker) {
 fn poll(s: &mut DshState, now: f64, tx: &mut Tx) -> bool {
   s.clock = now;
   s.now_ms = NOW_MS_BASE + (now * 1000.0) as i64;
-  let changed = s.poll_network();
-  changed | session_view::poll(s, now, tx)
+  let mut changed = s.poll_network();
+  changed |= session_view::poll(s, now, tx);
+  changed |= session_view::dock::permission::sync(s);
+  changed |= session_view::dock::question::poll(s, now, tx);
+  let shown = session_view::dock::shown(s);
+  if shown != s.dock_shown {
+    s.dock_shown = shown;
+    session_view::dock::morph(s, tx);
+    changed = true;
+  }
+  changed
+}
+
+/// Routes keys the reused dock owns, then the shell's delegate chord and permission Escape.
+fn on_key(s: &mut DshState, ev: &rune::KeyEvent, tx: &mut Tx) -> bool {
+  if session_view::dock::question_key(s, ev, tx) {
+    return true;
+  }
+  if session_view::dock::permission::asked(s).is_none() {
+    return false;
+  }
+  let mods = ev.mods;
+  let chord = (mods.ctrl || mods.cmd)
+    && mods.shift
+    && matches!(&ev.key, rune::Key::Text(text) if text.eq_ignore_ascii_case("d"));
+  if ev.key == rune::Key::Escape || chord {
+    s.delegate_shown();
+    return true;
+  }
+  false
 }
 
 fn short_id(id: &str) -> String {
@@ -200,6 +231,33 @@ fn view(s: &DshState, cx: &mut Cx<DshState>) -> El {
       .child(text("Select a session to read its transcript.").color(p.muted)),
   };
 
+  let pending = s.interactions.len();
+  let permission = session_view::dock::permission::asked(s).is_some();
+  let pending_row = (pending > 0).then(|| {
+    row()
+      .key("dsh-pending")
+      .w_full()
+      .gap(8.0)
+      .center_y()
+      .child(text(format!("Request 1 of {pending}")).color(p.muted))
+      .children(permission.then(|| {
+        row()
+          .key("dsh-delegate")
+          .radius(6.0)
+          .px(8.0)
+          .h(24.0)
+          .center_y()
+          .fill(p.layer1)
+          .on_press(|s: &mut DshState| s.delegate_shown())
+          .child(text("Delegate").color(p.text))
+      }))
+  });
+  let composer_note = if s.send_error.is_empty() {
+    String::new()
+  } else {
+    s.send_error.clone()
+  };
+
   let main = col()
     .key("dsh-main")
     .grow(1.0)
@@ -209,7 +267,10 @@ fn view(s: &DshState, cx: &mut Cx<DshState>) -> El {
     .padding(18.0)
     .gap(10.0)
     .child(status(s, &p))
-    .child(body);
+    .child(body)
+    .children(pending_row)
+    .children((!composer_note.is_empty()).then(|| text(composer_note).color(p.danger)))
+    .child(session_view::composer::composer(s, &p));
 
   col()
     .key("dsh-root")
@@ -249,27 +310,108 @@ fn fold_records(
   (transcript.model.messages.len(), parts, transcript.dropped)
 }
 
+/// Opens the `$events` generation and waits for its ready frame.
+fn live_connection(config: transport::Config) -> transport::Connection {
+  let connection = transport::spawn(config, std::sync::Arc::new(|| {}));
+  match connection
+    .events
+    .recv_timeout(std::time::Duration::from_secs(15))
+  {
+    Ok(transport::Event::Ready { .. }) => connection,
+    other => {
+      eprintln!("event stream not ready: {other:?}");
+      std::process::exit(1);
+    }
+  }
+}
+
+/// Reads the host and token or exits with the standard message.
+fn diagnostic_config() -> transport::Config {
+  let (base, token) = host::connection_config();
+  let Some(token) = token.filter(|value| !value.is_empty()) else {
+    eprintln!("set DSH_TOKEN or pass --token-stdin");
+    std::process::exit(1);
+  };
+  transport::Config { base, token }
+}
+
 fn main() {
+  if let Some(index) = std::env::args().position(|arg| arg == "--create") {
+    let Some(cwd) = std::env::args().nth(index + 1) else {
+      eprintln!("usage: dsh-rune --create <cwd>");
+      std::process::exit(1);
+    };
+    let config = diagnostic_config();
+    let connection = live_connection(config.clone());
+    let Some(cookie) = connection.shared.cookie() else {
+      eprintln!("no cookie");
+      std::process::exit(1);
+    };
+    match transport::rpc(
+      &config.base,
+      &cookie,
+      "session/create",
+      serde_json::json!({ "request": { "cwd": cwd } }),
+    ) {
+      Ok(value) => println!("{}", value["sessionId"].as_str().unwrap_or_default()),
+      Err(error) => {
+        eprintln!("{error}");
+        std::process::exit(1);
+      }
+    }
+    return;
+  }
+
+  if let Some(index) = std::env::args().position(|arg| arg == "--send") {
+    let (Some(session), Some(text)) = (
+      std::env::args().nth(index + 1),
+      std::env::args().nth(index + 2),
+    ) else {
+      eprintln!("usage: dsh-rune --send <sessionId> <text>");
+      std::process::exit(1);
+    };
+    let config = diagnostic_config();
+    let connection = live_connection(config.clone());
+    let shared = connection.shared;
+    let receipt = match transport::upload(
+      &shared,
+      &config.base,
+      &session,
+      "rune-attach.txt",
+      b"attached by dsh-rune\n",
+    ) {
+      Ok(receipt) => receipt,
+      Err(error) => {
+        eprintln!("upload failed: {error}");
+        std::process::exit(1);
+      }
+    };
+    let content = serde_json::json!([
+      { "type": "text", "text": text },
+      { "type": "file", "receiptId": receipt },
+    ]);
+    let request_id = format!("rune-diag-{:x}", host::process_nonce());
+    match transport::prompt(&shared, &config.base, &request_id, &session, content) {
+      Ok(()) => println!(
+        "{}",
+        serde_json::json!({ "accepted": true, "receipt": receipt })
+      ),
+      Err(error) => {
+        eprintln!("prompt failed: {error}");
+        std::process::exit(1);
+      }
+    }
+    return;
+  }
+
   if let Some(index) = std::env::args().position(|arg| arg == "--follow") {
     let Some(session) = std::env::args().nth(index + 1) else {
       eprintln!("usage: dsh-rune --follow <sessionId>");
       std::process::exit(1);
     };
-    let (base, token) = host::connection_config();
-    let Some(token) = token.filter(|value| !value.is_empty()) else {
-      eprintln!("set DSH_TOKEN or pass --token-stdin");
-      std::process::exit(1);
-    };
-    let config = transport::Config { base, token };
+    let config = diagnostic_config();
     // The app holds the `$events` generation open while it follows, so the diagnostic does too.
-    let events = transport::spawn(config.clone(), std::sync::Arc::new(|| {}));
-    match events.recv_timeout(std::time::Duration::from_secs(15)) {
-      Ok(transport::Event::Ready { .. }) => {}
-      other => {
-        eprintln!("event stream not ready: {other:?}");
-        std::process::exit(1);
-      }
-    }
+    let _connection = live_connection(config.clone());
     let stream = transport::follow::open(config, session.clone(), std::sync::Arc::new(|| {}), None);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     let mut summary = serde_json::json!({
@@ -367,11 +509,15 @@ fn main() {
       }),
       ("session", |s: &mut DshState| host::install_fixture(s)),
       ("live", |s: &mut DshState| host::install_live_fixture(s)),
+      ("tools", |s: &mut DshState| host::install_tools(s)),
+      ("approval", |s: &mut DshState| host::install_approval(s)),
+      ("question", |s: &mut DshState| host::install_question(s)),
     ],
     fonts: rune_theme_opencode::FONTS,
     families: rune_theme_opencode::FAMILIES,
     setup: Some(setup),
     poll: Some(poll),
+    on_key: Some(on_key),
     ..rune::AppSpec::new("DSH (Rune)", (1280.0, 820.0), DshState::fresh, view)
   };
   rune::run(spec);
@@ -390,6 +536,66 @@ mod ui_tests {
     state.sessions = host::fixture_sessions();
     state.pending = None;
     state
+  }
+
+  #[test]
+  fn clicking_send_submits_once_and_keeps_the_draft_until_accepted() {
+    let mut state = state();
+    state.selected = Some("ses_alpha_fixture".to_owned());
+    state.transcripts.insert(
+      "ses_alpha_fixture".to_owned(),
+      host::SessionTranscript::start("ses_alpha_fixture"),
+    );
+    // The fake Host holds the prompt reply, so the in-flight state is deterministic.
+    let ws = test_host::fake_ws_events(vec![]);
+    let (base, _, _) = test_host::fake_api(
+      ws,
+      true,
+      std::time::Duration::from_millis(800),
+      std::time::Duration::ZERO,
+    );
+    state.config = Some(transport::Config {
+      base,
+      token: "good".to_owned(),
+    });
+    state.shared = Some(transport::shared_for_test("dsh-auth=test"));
+    state.drafts.insert(
+      "ses_alpha_fixture".to_owned(),
+      rune::TextEdit::new("ship it"),
+    );
+    let mut runtime = Runtime::new(state, view, (1280.0, 820.0), Env::new(true, 1.0));
+    runtime.frame(0.0);
+    assert!(runtime.accessibility_action("submit", A11yAction::Click, None));
+    runtime.frame(0.0);
+    assert_eq!(runtime.state.request_seq, 1);
+    assert_eq!(
+      runtime.state.send_in_flight.as_deref(),
+      Some("ses_alpha_fixture")
+    );
+    assert_eq!(
+      runtime.state.drafts["ses_alpha_fixture"].text, "ship it",
+      "the draft stays until accepted"
+    );
+    assert!(runtime.accessibility_action("submit", A11yAction::Click, None));
+    runtime.frame(0.0);
+    assert_eq!(runtime.state.request_seq, 1, "a second click is ignored");
+  }
+
+  #[test]
+  fn typing_a_custom_answer_lands_in_the_reply_batch() {
+    let mut state = state();
+    host::install_question(&mut state);
+    let mut runtime = Runtime::new(state, view, (1280.0, 820.0), Env::new(true, 1.0));
+    runtime.frame(0.0);
+    session_view::dock::question::type_text(&mut runtime.state, "custom value");
+    let question = runtime
+      .state
+      .interactions
+      .first()
+      .expect("question")
+      .clone();
+    let answer = interaction::question_answer(&runtime.state.dock, &question.id, &question.request);
+    assert_eq!(answer["answers"][0]["custom"], "custom value");
   }
 
   #[test]

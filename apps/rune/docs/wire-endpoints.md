@@ -11,6 +11,18 @@ relative to the repository root; line numbers live in tests, not here.
 | `session/list`   | `{ "_request": {} }` or `{ "_request": { cursor?: string } }` | `{ items: SessionSummary[] }`                           | [`packages/api/session-controller/src/index.ts`](../../../packages/api/session-controller/src/index.ts) `list` |
 | `session/search` | `{ "request": { query: string } }`                 | `{ items: { sessionId, snippet }[], hasMore: boolean }` | same file, `search`                                                                                            |
 | `session/create` | `{ "request": { workspaceId?, cwd?, sessionId?, agentPreset? } }` | `{ sessionId, agentPreset? }`                           | same file, `create`                                                                                            |
+| `session/prompt` | `{ "request": { requestId, sessionId, mode: "queue" \| "steer", content: PromptContentPart[] } }` | `{ accepted: true }`                                    | same file, `prompt`                                                                                            |
+| `session/cancel` | `{ "request": { sessionId } }`                     | `{ accepted: true }`                                    | same file, `cancel`                                                                                            |
+| `$events/result` | `{ clientId, eventId, outcome }`                   | `null`                                                  | [`packages/api/gateway/src/index.ts`](../../../packages/api/gateway/src/index.ts) `REMOTE_EVENT_RESULT_ENDPOINT` |
+
+`PromptContentPart` is `{type:'text', text}`, `{type:'file', receiptId}`, or
+`{type:'image', mediaType, data, name?}`. `outcome` is `{kind:'next'}`,
+`{kind:'result', value?}`, or `{kind:'rejected', error:{name, message, code?, details?}}`.
+
+`$events/result` must use the same Peer (Cookie) as the `$events` socket that received the
+`clientId`; the Host rejects a result from another Peer with `gateway/interactions-forbidden`. The
+client therefore reuses the live generation's Cookie for every unary call instead of opening a new
+`/connect`.
 
 `SessionSummary` fields: `sessionId`, `updatedAt`, `running`, `blank`, `agentAvailable`,
 optional `parentSessionId`, `origin`, `cwd`, `projections`
@@ -79,18 +91,23 @@ instead holds compact `text-chunks` / `reasoning-chunks` / `tool-call-chunks` / 
 
 ## Forwarded waterfalls
 
-| Event                    | Request                                                    | Legal reply                                                    |
-| ------------------------ | ---------------------------------------------------------- | -------------------------------------------------------------- |
-| `approval/request`       | `{ toolName, callId?, reason?, displayReason? }`           | `'allowed-once' \| 'rejected' \| 'cancelled' \| 'unavailable'` |
-| `user-questions/request` | `{ questions: [{ id, question, options, multiSelect? }] }` | `{ answers: [{ id, selected: string[], custom?: string }] }`   |
+`$events` delivers `{type:'waterfall', event, eventId, agentId, request}` and
+`{type:'cancel', eventId}`; the frame carries the Agent, not the Session, so the shell attributes a
+pending request to the Session it is showing.
+
+| Event                    | Request                                                                       | Legal reply                                                    |
+| ------------------------ | ----------------------------------------------------------------------------- | -------------------------------------------------------------- |
+| `approval/request`       | `{ toolName, callId?, reason?, displayReason? }`                              | `'allowed-once' \| 'rejected' \| 'cancelled' \| 'unavailable'` |
+| `user-questions/request` | `{ questions: [{ id, question, detail?, header?, options?, multiSelect? }] }` | `{ answers: [{ id, selected: string[], custom?: string }] }`   |
 
 Replies go to `POST /api/$events/result` as
 `{args:{clientId, eventId, outcome}}` with `outcome` = `{kind:'next'}`, `{kind:'result', value?}`,
 or `{kind:'rejected', error}`. Only owner Peers with `interactions === 'answer'` may answer.
 
-The client opens `$events` to receive a generation and lists sessions; it does not answer
-waterfalls yet. While it is the only answering client, an approval request waits until the dock
-slice wires the reply path.
+The client answers approvals (`once` → `allowed-once`, `reject` → `rejected`, `always` suppressed)
+and questions from the reused dock. Unknown waterfall events are delegated with `{kind:'next'}` so
+another answerer in the chain can take them. Escape and the Delegate action send `{kind:'next'}` for
+the shown permission; dismissing a question form does the same.
 
 ## Known limits
 
@@ -105,14 +122,22 @@ slice wires the reply path.
 - Durable events with no transcript role are counted, not rendered: `turn/*`, `step/start`,
   `request/header`, `job/*`, `workspace/changes`, `goal/change`, `agent/inbox/spliced`, and
   `assistant/attempt` without an open message.
-- Injected `user/message` context (`source.kind` other than `user`) is not rendered yet; notices
-  arrive with the composer slice.
+- Injected `user/message` context (`source.kind` other than `user`) is not rendered yet.
+- File attachments sent with a prompt are not drawn on the user bubble; the composer chip shows
+  the upload before sending.
+- Image uploads (`mediaType` query parameter) and `session/attachment` reads are not wired; the
+  attach flow uploads files only.
+- A waterfall carries no Session id, so pending requests show on the active Session rather than
+  being attributed to their originating Session.
 
 ## Exact Fetch routes
 
 | Route                                            | Body                       | Reply                         |
 | ------------------------------------------------ | -------------------------- | ----------------------------- |
-| `POST /api/session/uploadFileBinary?sessionId=…` | `application/octet-stream` | HTTP 200 `{ok, value\|error}` |
+| `POST /api/session/uploadFileBinary?sessionId=…&name=…` | `application/octet-stream` | HTTP 200 `{ok, value:{receiptId, file}\|error}` |
+
+The upload route answers HTTP 200 even on failure, so the client reads `ok` from the body. A
+successful receipt is sent back as `{type:'file', receiptId}` in the next prompt.
 
 ## Authentication
 

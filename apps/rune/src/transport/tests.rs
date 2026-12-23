@@ -330,7 +330,7 @@ fn next(rx: &std::sync::mpsc::Receiver<Event>) -> Event {
 }
 
 fn start(host: &Host) -> std::sync::mpsc::Receiver<Event> {
-  spawn(config(host, "good"), Arc::new(|| {}))
+  spawn(config(host, "good"), Arc::new(|| {})).events
 }
 
 #[test]
@@ -534,9 +534,163 @@ fn token_never_reaches_events_or_debug() {
     token: sentinel.to_owned(),
   };
   assert!(!format!("{config:?}").contains(sentinel));
-  let rx = spawn(config, Arc::new(|| {}));
+  let rx = spawn(config, Arc::new(|| {})).events;
   let event = next(&rx);
   let text = format!("{event:?}");
   assert!(!text.contains(sentinel), "{text}");
   assert!(text.contains("connection failed"), "{text}");
+}
+
+// --- Unary prompt/cancel/result/upload and forwarded waterfalls ---
+
+use crate::test_host::{fake_api, fake_ws_events};
+
+#[test]
+fn prompt_cancel_and_result_share_the_generation_cookie() {
+  let ws = fake_ws_events(vec![]);
+  let (base, requests, connects) = fake_api(ws, true, Duration::ZERO, Duration::ZERO);
+  let connection = spawn(
+    Config {
+      base: base.clone(),
+      token: "good".to_owned(),
+    },
+    Arc::new(|| {}),
+  );
+  let rx = connection.events;
+  assert!(matches!(next(&rx), Event::Ready { .. }));
+  let shared = connection.shared;
+  super::prompt(
+    &shared,
+    &base,
+    "req-1",
+    "ses_alpha",
+    json!([{ "type": "text", "text": "hi" }]),
+  )
+  .expect("prompt");
+  super::cancel(&shared, &base, "ses_alpha").expect("cancel");
+  let hits = super::search_sessions(&shared, &base, "alpha").expect("search");
+  assert!(hits.is_empty());
+  super::answer_event(
+    &shared,
+    &base,
+    "client-1",
+    "evt-1",
+    json!({ "kind": "result", "value": "allowed-once" }),
+  )
+  .expect("result");
+  assert_eq!(
+    *connects.lock().unwrap(),
+    1,
+    "unary calls reuse the generation cookie instead of a new /connect"
+  );
+  let requests = requests.lock().unwrap();
+  let prompt = requests
+    .iter()
+    .find(|(path, _, _)| path == "/api/session/prompt")
+    .expect("prompt request");
+  assert!(prompt.1.contains("cookie: dsh-auth=test"));
+  let body: serde_json::Value = serde_json::from_str(&prompt.2).unwrap();
+  assert_eq!(body["method"], "session/prompt");
+  assert_eq!(body["payload"]["args"]["request"]["requestId"], "req-1");
+  assert_eq!(body["payload"]["args"]["request"]["sessionId"], "ses_alpha");
+  assert_eq!(body["payload"]["args"]["request"]["mode"], "queue");
+  assert_eq!(
+    body["payload"]["args"]["request"]["content"][0]["text"],
+    "hi"
+  );
+  assert!(
+    requests
+      .iter()
+      .any(|(path, _, _)| path == "/api/session/search"),
+    "search reused the generation cookie"
+  );
+  let cancel = requests
+    .iter()
+    .find(|(path, _, _)| path == "/api/session/cancel")
+    .expect("cancel request");
+  let body: serde_json::Value = serde_json::from_str(&cancel.2).unwrap();
+  assert_eq!(body["payload"]["args"]["request"]["sessionId"], "ses_alpha");
+  let result = requests
+    .iter()
+    .find(|(path, _, _)| path == "/api/$events/result")
+    .expect("result request");
+  let body: serde_json::Value = serde_json::from_str(&result.2).unwrap();
+  let args = body["payload"]["args"].as_object().expect("args object");
+  let mut keys: Vec<&str> = args.keys().map(String::as_str).collect();
+  keys.sort_unstable();
+  assert_eq!(keys, ["clientId", "eventId", "outcome"]);
+  assert_eq!(args["clientId"], "client-1");
+  assert_eq!(args["eventId"], "evt-1");
+  assert_eq!(args["outcome"]["kind"], "result");
+  assert_eq!(args["outcome"]["value"], "allowed-once");
+}
+
+#[test]
+fn upload_sends_octet_stream_and_parses_the_receipt() {
+  let (base, requests, _) = fake_api(1, true, Duration::ZERO, Duration::ZERO);
+  let shared = super::Shared::default();
+  shared.set_cookie(Some("dsh-auth=test"));
+  let receipt = super::upload(&shared, &base, "ses_alpha", "notes.txt", b"hello").expect("upload");
+  assert_eq!(receipt, "rcpt-1");
+  let requests = requests.lock().unwrap();
+  let (path, headers, body) = requests
+    .iter()
+    .find(|(path, _, _)| path.starts_with("/api/session/uploadFileBinary?"))
+    .expect("upload request");
+  assert!(path.contains("sessionId=ses_alpha"), "{path}");
+  assert!(path.contains("name=notes.txt"), "{path}");
+  assert!(headers.contains("content-type: application/octet-stream"));
+  assert!(headers.contains("cookie: dsh-auth=test"));
+  assert_eq!(body, "hello");
+}
+
+#[test]
+fn upload_failure_reports_the_host_error() {
+  let (base, _, _) = fake_api(1, false, Duration::ZERO, Duration::ZERO);
+  let shared = super::Shared::default();
+  shared.set_cookie(Some("dsh-auth=test"));
+  let error = super::upload(&shared, &base, "ses_alpha", "big.bin", b"x").expect_err("failure");
+  assert!(error.contains("file-upload/too-large"), "{error}");
+  assert!(error.contains("too big"), "{error}");
+}
+
+#[test]
+fn waterfall_and_cancel_frames_reach_the_ui() {
+  let ws = fake_ws_events(vec![
+    json!({
+      "type": "waterfall",
+      "event": "approval/request",
+      "eventId": "evt-1",
+      "agentId": "agent-1",
+      "request": { "toolName": "shell", "reason": "run tests" },
+    }),
+    json!({ "type": "cancel", "eventId": "evt-1" }),
+  ]);
+  let (base, _, _) = fake_api(ws, true, Duration::ZERO, Duration::ZERO);
+  let connection = spawn(
+    Config {
+      base,
+      token: "good".to_owned(),
+    },
+    Arc::new(|| {}),
+  );
+  let rx = connection.events;
+  assert!(matches!(next(&rx), Event::Ready { .. }));
+  assert!(matches!(next(&rx), Event::Sessions(_)));
+  match next(&rx) {
+    Event::Waterfall {
+      event,
+      event_id,
+      request,
+    } => {
+      assert_eq!(event, "approval/request");
+      assert_eq!(event_id, "evt-1");
+      assert_eq!(request["toolName"], "shell");
+    }
+    other => panic!("expected a waterfall, got {other:?}"),
+  }
+  match next(&rx) {
+    Event::Cancelled { event_id } => assert_eq!(event_id, "evt-1"),
+    other => panic!("expected a cancellation, got {other:?}"),
+  }
 }

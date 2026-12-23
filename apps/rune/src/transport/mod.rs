@@ -6,9 +6,9 @@ pub mod mux;
 #[cfg(test)]
 mod tests;
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -40,15 +40,83 @@ impl std::fmt::Debug for Config {
 #[derive(Debug)]
 pub enum Event {
   /// The host accepted the token and `$events` sent its ready item.
-  Ready { home: String },
+  Ready {
+    /// Host home reported in the ready frame.
+    home: String,
+  },
   /// The session list for the current generation.
   Sessions(Vec<SessionSummary>),
+  /// One pending agent-scoped waterfall the client may answer.
+  Waterfall {
+    /// Event name, for example `approval/request`.
+    event: String,
+    /// Correlation id used in the reply.
+    event_id: String,
+    /// Projected request fields.
+    request: Value,
+  },
+  /// The Host withdrew one pending waterfall.
+  Cancelled {
+    /// Correlation id of the withdrawn request.
+    event_id: String,
+  },
   /// The token was rejected; retrying cannot help.
   AuthRequired(String),
   /// The trust fence or host configuration refused this source.
   Refused(String),
   /// A transient failure; the worker is retrying.
   Reconnecting(String),
+}
+
+/// Credentials of the current `$events` generation, shared with unary callers.
+///
+/// The Host revokes a Cookie when its socket closes, so callers read the current value and treat
+/// a missing one as "not connected".
+#[derive(Clone, Default)]
+pub struct Shared {
+  cookie: Arc<Mutex<Option<String>>>,
+  client_id: Arc<Mutex<Option<String>>>,
+}
+
+impl Shared {
+  /// The Cookie of the live generation.
+  pub fn cookie(&self) -> Option<String> {
+    self.cookie.lock().ok().and_then(|value| value.clone())
+  }
+
+  /// The client id from the live generation's ready frame.
+  pub fn client_id(&self) -> Option<String> {
+    self.client_id.lock().ok().and_then(|value| value.clone())
+  }
+
+  fn set_cookie(&self, value: Option<&str>) {
+    if let Ok(mut slot) = self.cookie.lock() {
+      *slot = value.map(str::to_owned);
+    }
+  }
+
+  fn set_client_id(&self, value: Option<&str>) {
+    if let Ok(mut slot) = self.client_id.lock() {
+      *slot = value.map(str::to_owned);
+    }
+  }
+}
+
+/// A generation handle with a fixed Cookie and client id, for tests that call unary helpers.
+#[cfg(test)]
+pub(crate) fn shared_for_test(cookie: &str) -> Shared {
+  let shared = Shared::default();
+  shared.set_cookie(Some(cookie));
+  shared.set_client_id(Some("client-1"));
+  shared
+}
+
+/// The event stream and credentials of one connection worker.
+pub struct Connection {
+  /// Events the UI polls.
+  pub events: Receiver<Event>,
+  /// Credentials of the current generation.
+  pub shared: Shared,
 }
 
 /// Failure from one RPC call.
@@ -69,14 +137,16 @@ impl std::fmt::Display for RpcError {
   }
 }
 
-/// Starts the connection worker and returns the event stream the UI polls.
+/// Starts the connection worker and returns its event stream and shared credentials.
 ///
 /// `wake` runs after every event so an idle shell repaints without input.
-pub fn spawn(config: Config, wake: Arc<dyn Fn() + Send + Sync>) -> Receiver<Event> {
+pub fn spawn(config: Config, wake: Arc<dyn Fn() + Send + Sync>) -> Connection {
   let (tx, rx) = channel();
+  let shared = Shared::default();
   let events = Events { tx, wake };
-  thread::spawn(move || run(config, &events));
-  rx
+  let worker_shared = shared.clone();
+  thread::spawn(move || run(config, &events, &worker_shared));
+  Connection { events: rx, shared }
 }
 
 struct Events {
@@ -91,10 +161,10 @@ impl Events {
   }
 }
 
-fn run(config: Config, events: &Events) {
+fn run(config: Config, events: &Events, shared: &Shared) {
   let mut attempt = 0u32;
   loop {
-    match generation(&config, events) {
+    match generation(&config, events, shared) {
       Generation::Halt => return,
       Generation::Retry => {
         attempt = attempt.saturating_add(1);
@@ -114,7 +184,16 @@ enum Generation {
   Reconnect,
 }
 
-fn generation(config: &Config, events: &Events) -> Generation {
+fn generation(config: &Config, events: &Events, shared: &Shared) -> Generation {
+  shared.set_cookie(None);
+  shared.set_client_id(None);
+  let result = generation_inner(config, events, shared);
+  shared.set_cookie(None);
+  shared.set_client_id(None);
+  result
+}
+
+fn generation_inner(config: &Config, events: &Events, shared: &Shared) -> Generation {
   let (cookie, ws) = match connect(config) {
     Ok(value) => value,
     Err(ConnectError::Status(401)) => {
@@ -151,6 +230,7 @@ fn generation(config: &Config, events: &Events) -> Generation {
     }
   };
 
+  shared.set_cookie(Some(&cookie));
   let mut socket = match mux::open(&ws, &cookie) {
     Ok(value) => value,
     Err(mux::OpenError::Status(403)) => {
@@ -185,6 +265,10 @@ fn generation(config: &Config, events: &Events) -> Generation {
         .as_str()
         .unwrap_or_default()
         .to_owned();
+      let client_id = value["clientId"].as_str().unwrap_or_default();
+      if !client_id.is_empty() {
+        shared.set_client_id(Some(client_id));
+      }
       events.send(Event::Ready { home });
     }
     Ok(_) => {
@@ -221,12 +305,15 @@ fn generation(config: &Config, events: &Events) -> Generation {
         )));
         return Generation::Reconnect;
       }
-      Ok(mux::ServerFrame::Item { stream_id, .. }) => {
+      Ok(mux::ServerFrame::Item { stream_id, value }) => {
         if stream_id != events_stream {
           events.send(Event::Reconnecting(format!(
             "unexpected stream {stream_id}"
           )));
           return Generation::Reconnect;
+        }
+        if let Some(value) = value {
+          forward_event(&value, events);
         }
       }
       Err(error) => {
@@ -234,6 +321,31 @@ fn generation(config: &Config, events: &Events) -> Generation {
         return Generation::Reconnect;
       }
     }
+  }
+}
+
+/// Forwards one `$events` item the UI handles: pending waterfalls and their cancellations.
+fn forward_event(value: &Value, events: &Events) {
+  match value["type"].as_str().unwrap_or_default() {
+    "waterfall" => {
+      let event = value["event"].as_str().unwrap_or_default().to_owned();
+      let event_id = value["eventId"].as_str().unwrap_or_default().to_owned();
+      if event_id.is_empty() {
+        return;
+      }
+      events.send(Event::Waterfall {
+        event,
+        event_id,
+        request: value["request"].clone(),
+      });
+    }
+    "cancel" => {
+      let event_id = value["eventId"].as_str().unwrap_or_default().to_owned();
+      if !event_id.is_empty() {
+        events.send(Event::Cancelled { event_id });
+      }
+    }
+    _ => {}
   }
 }
 
@@ -333,14 +445,21 @@ pub fn fetch_sessions(config: &Config) -> Result<Vec<SessionSummary>, String> {
   list_sessions(&config.base, &cookie).map_err(|error| error.to_string())
 }
 
+fn live_cookie(shared: &Shared) -> Result<String, RpcError> {
+  shared
+    .cookie()
+    .ok_or_else(|| RpcError::Transport("not connected".to_owned()))
+}
+
 /// Search session content on the host.
 pub fn search_sessions(
-  config: &Config,
+  shared: &Shared,
+  base: &str,
   query: &str,
 ) -> Result<Vec<crate::session::SessionSearchItem>, String> {
-  let (cookie, _ws) = connect(config).map_err(|error| error.to_string())?;
+  let cookie = live_cookie(shared).map_err(|error| error.to_string())?;
   let value = rpc(
-    &config.base,
+    base,
     &cookie,
     "session/search",
     json!({ "request": { "query": query } }),
@@ -353,6 +472,113 @@ pub fn search_sessions(
   let search: SearchValue =
     serde_json::from_value(value).map_err(|error| format!("invalid search result: {error}"))?;
   Ok(search.items)
+}
+
+/// Sends one prompt into a Session's inbox.
+///
+/// `content` is the wire `PromptContentPart[]`: text, file receipts, or inline images.
+pub fn prompt(
+  shared: &Shared,
+  base: &str,
+  request_id: &str,
+  session_id: &str,
+  content: Value,
+) -> Result<(), RpcError> {
+  let cookie = live_cookie(shared)?;
+  rpc(
+    base,
+    &cookie,
+    "session/prompt",
+    json!({
+      "request": {
+        "requestId": request_id,
+        "sessionId": session_id,
+        "mode": "queue",
+        "content": content,
+      }
+    }),
+  )?;
+  Ok(())
+}
+
+/// Cancels the active turn of a Session without dropping its queued input.
+pub fn cancel(shared: &Shared, base: &str, session_id: &str) -> Result<(), RpcError> {
+  let cookie = live_cookie(shared)?;
+  rpc(
+    base,
+    &cookie,
+    "session/cancel",
+    json!({ "request": { "sessionId": session_id } }),
+  )?;
+  Ok(())
+}
+
+/// Answers one pending waterfall through `$events/result`.
+///
+/// `outcome` is `{kind:'next'}`, `{kind:'result', value?}`, or `{kind:'rejected', error}`.
+pub fn answer_event(
+  shared: &Shared,
+  base: &str,
+  client_id: &str,
+  event_id: &str,
+  outcome: Value,
+) -> Result<(), RpcError> {
+  let cookie = live_cookie(shared)?;
+  rpc(
+    base,
+    &cookie,
+    "$events/result",
+    json!({
+      "clientId": client_id,
+      "eventId": event_id,
+      "outcome": outcome,
+    }),
+  )?;
+  Ok(())
+}
+
+/// Uploads one file for a Session and returns its receipt id.
+///
+/// The route answers HTTP 200 with `{ok, value|error}` even on failure, so the body decides.
+pub fn upload(
+  shared: &Shared,
+  base: &str,
+  session_id: &str,
+  name: &str,
+  bytes: &[u8],
+) -> Result<String, String> {
+  let cookie = shared.cookie().ok_or_else(|| "not connected".to_owned())?;
+  let mut url = Url::parse(&format!(
+    "{}/api/session/uploadFileBinary",
+    base.trim_end_matches('/')
+  ))
+  .map_err(|error| error.to_string())?;
+  url
+    .query_pairs_mut()
+    .append_pair("sessionId", session_id)
+    .append_pair("name", name);
+  let response = agent()
+    .post(url.as_str())
+    .set("content-type", "application/octet-stream")
+    .set("cookie", &cookie)
+    .send_bytes(bytes);
+  let response = match response {
+    Ok(response) => response,
+    Err(ureq::Error::Status(status, _)) => return Err(format!("upload failed: HTTP {status}")),
+    Err(ureq::Error::Transport(error)) => return Err(transport_text(error)),
+  };
+  let body: Value = response
+    .into_json()
+    .map_err(|_| "the host returned a non-JSON upload reply".to_owned())?;
+  if body["ok"].as_bool() != Some(true) {
+    let code = body["error"]["code"].as_str().unwrap_or("gateway/internal");
+    let message = body["error"]["message"].as_str().unwrap_or("upload failed");
+    return Err(format!("{code}: {message}"));
+  }
+  body["value"]["receiptId"]
+    .as_str()
+    .map(str::to_owned)
+    .ok_or_else(|| "the upload reply carried no receipt".to_owned())
 }
 
 fn list_sessions(base: &str, cookie: &str) -> Result<Vec<SessionSummary>, RpcError> {

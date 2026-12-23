@@ -1,8 +1,9 @@
 # DSH Rune client
 
 Native Rune face for DeepSeek Harness. It connects to a running `dsh web` host, lists sessions with
-a local filter, follows a selected session through a live assistant fold, and renders the reused
-OpenCode timeline. Composer, approvals, and the sidecar come later.
+a local filter, follows a selected session through a live assistant fold, renders the reused
+OpenCode timeline and composer, and answers approvals and questions through the reused dock. The
+sidecar and P1 views come later.
 
 ## Build
 
@@ -33,7 +34,9 @@ listings and shell history.
 Diagnostics: `cargo run -- --sessions` connects once, prints the session list as JSON, and exits.
 `cargo run -- --follow <sessionId>` opens the event generation and then one `session/follow`
 stream, prints the snapshot cursor, event type counts, and the adapter's message, part, and dropped
-counts, and exits.
+counts, and exits. `cargo run -- --create <cwd>` prints a new session id, and
+`cargo run -- --send <sessionId> <text>` uploads a small file and sends a prompt with it, printing
+the receipt and `accepted`.
 
 ## Headless check
 
@@ -44,15 +47,17 @@ cargo run -- --list-scenes
 pwsh -NoProfile -File scripts/check.ps1   # builds and asserts the tree
 ```
 
-Scenes: `list` (session rows), `filtered` (a filter query), `session` (the Slice 0 timeline
-fixture), `live` (a recorded follow snapshot plus a live chunk replayed through the fold), and
-`auth` (missing token). Pass requires the `--tree` output to contain the expected text and roles; a
-produced PNG alone is not evidence.
+Scenes: `list` (session rows), `filtered` (a filter query), `session` (the scaffold timeline
+fixture with the composer), `live` (a fixture follow snapshot plus a live chunk replayed through
+the fold), `tools` (a finished tool call card), `approval` and `question` (the dock faces), and
+`auth` (missing token). Pass requires the `--tree` output to contain the expected text, keys, and
+roles; a produced PNG alone is not evidence.
 
 ## Evidence
 
 - [Slice 0](docs/slice-0-evidence.md)
 - [Slice 1](docs/slice-1-evidence.md)
 - [Slice 2](docs/slice-2-evidence.md)
+- [Slice 3](docs/slice-3-evidence.md)
 - [Wire endpoints](docs/wire-endpoints.md)
 - [CI job](docs/ci-job.md)

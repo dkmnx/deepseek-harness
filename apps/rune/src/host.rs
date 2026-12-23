@@ -1,16 +1,22 @@
 //! DSH host state, transport events, and the reused `session-view` contract.
 
 use std::collections::HashMap;
-use std::sync::mpsc::{Receiver, channel};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread;
 
-use opencode_kit::model::Transcript;
+use opencode_kit::model::{Attachment, Pending, Transcript};
 use rune::TextEdit;
 use rune_knobs::Knobs;
+use serde_json::Value;
+use session_view::composer::ComposerHost;
+use session_view::dock::{Dock, DockHost};
 use session_view::{TimelineHost, ViewState};
 
 use crate::NOW_MS_BASE;
 use crate::assistant_stream::{Action, LiveTail};
+use crate::interaction::{self, Interaction};
 use crate::model::adapter::{self, SESSION_ID, fixture_transcript};
 use crate::session::{SessionSearchItem, SessionSummary};
 use crate::transport::follow::{self, Follow, FollowEvent};
@@ -78,6 +84,30 @@ impl SessionTranscript {
 /// Outcome of one host search request.
 type SearchResult = (u64, Result<Vec<SessionSearchItem>, String>);
 
+/// One file upload still in flight.
+pub struct Uploading {
+  /// Upload identity used by the cancel hook.
+  pub id: String,
+  /// Display name shown on the chip.
+  pub name: String,
+}
+
+/// Result of one file upload worker.
+pub struct UploadDone {
+  /// Upload identity.
+  pub id: String,
+  /// Session the upload was started for.
+  pub session: String,
+  /// Display name.
+  pub name: String,
+  /// Media type guessed from the file name.
+  pub mime: String,
+  /// File bytes kept for the composer chip.
+  pub bytes: Arc<[u8]>,
+  /// Host receipt id, or the failure text.
+  pub result: Result<String, String>,
+}
+
 /// Delay before a reopen attempt, so a failing stream cannot spin on the render thread.
 const REOPEN_DELAY: std::time::Duration = std::time::Duration::from_millis(500);
 
@@ -93,6 +123,7 @@ pub struct DshState {
   pub(crate) events: Option<Receiver<Event>>,
   pub(crate) pending: Option<Config>,
   pub(crate) config: Option<Config>,
+  pub(crate) shared: Option<transport::Shared>,
   pub(crate) selected: Option<String>,
   pub(crate) transcripts: HashMap<String, SessionTranscript>,
   pub(crate) follow: Option<Follow>,
@@ -102,6 +133,42 @@ pub struct DshState {
   pub(crate) reopen_attempts: u32,
   /// Follow-stream failure shown beside the connection status.
   pub(crate) follow_error: String,
+  /// Composer drafts per Session; memory-only.
+  pub(crate) drafts: HashMap<String, TextEdit>,
+  /// Draft handed to the composer while no Session is selected.
+  pub(crate) empty_draft: TextEdit,
+  /// Session with a prompt awaiting its host reply.
+  pub(crate) send_in_flight: Option<String>,
+  /// Text of the prompt in flight, cleared from the draft only on acceptance.
+  pub(crate) sent_text: String,
+  /// Composer failure shown beside the draft.
+  pub(crate) send_error: String,
+  /// Number of attachments the in-flight prompt carried.
+  pub(crate) sent_receipts: usize,
+  /// Process nonce mixed into client-minted request ids so a restart cannot collide.
+  pub(crate) nonce: u128,
+  pub(crate) prompt_tx: Sender<Result<(), transport::RpcError>>,
+  pub(crate) prompt_rx: Receiver<Result<(), transport::RpcError>>,
+  /// Client-minted prompt identity counter.
+  pub(crate) request_seq: u64,
+  /// Pending Host waterfalls in arrival order.
+  pub(crate) interactions: Vec<Interaction>,
+  /// Reused dock state.
+  pub(crate) dock: Dock,
+  /// Dock face shown on the previous frame, for `dock::morph`.
+  pub(crate) dock_shown: Option<String>,
+  /// Uploaded files attached to the next prompt, per Session.
+  pub(crate) attachments: HashMap<String, Vec<Attachment>>,
+  /// Host receipt for each attachment, in the same order.
+  pub(crate) receipts: HashMap<String, Vec<Option<String>>>,
+  /// Uploads still in flight, per Session.
+  pub(crate) uploading: HashMap<String, Vec<Uploading>>,
+  pub(crate) upload_tx: Sender<UploadDone>,
+  pub(crate) upload_rx: Receiver<UploadDone>,
+  pub(crate) reply_tx: Sender<(String, Result<(), transport::RpcError>)>,
+  pub(crate) reply_rx: Receiver<(String, Result<(), transport::RpcError>)>,
+  pub(crate) cancel_tx: Sender<Result<(), transport::RpcError>>,
+  pub(crate) cancel_rx: Receiver<Result<(), transport::RpcError>>,
   pub(crate) search_seq: u64,
   pub(crate) search_rx: Option<Receiver<SearchResult>>,
   pub(crate) search_items: Vec<SessionSearchItem>,
@@ -122,6 +189,10 @@ pub fn headless() -> bool {
 impl DshState {
   /// Builds a disconnected state without reading arguments, the environment, or stdin.
   pub(crate) fn offline() -> Self {
+    let (prompt_tx, prompt_rx) = channel();
+    let (upload_tx, upload_rx) = channel();
+    let (reply_tx, reply_rx) = channel();
+    let (cancel_tx, cancel_rx) = channel();
     Self {
       conn: Conn::Disconnected,
       last_error: String::new(),
@@ -130,12 +201,35 @@ impl DshState {
       events: None,
       pending: None,
       config: None,
+      shared: None,
       selected: None,
       transcripts: HashMap::new(),
       follow: None,
       wake: None,
       reopen_attempts: 0,
       follow_error: String::new(),
+      drafts: HashMap::new(),
+      empty_draft: TextEdit::new(""),
+      send_in_flight: None,
+      sent_text: String::new(),
+      send_error: String::new(),
+      sent_receipts: 0,
+      nonce: process_nonce(),
+      prompt_tx,
+      prompt_rx,
+      request_seq: 0,
+      interactions: Vec::new(),
+      dock: Dock::default(),
+      dock_shown: None,
+      attachments: HashMap::new(),
+      receipts: HashMap::new(),
+      uploading: HashMap::new(),
+      upload_tx,
+      upload_rx,
+      reply_tx,
+      reply_rx,
+      cancel_tx,
+      cancel_rx,
       search_seq: 0,
       search_rx: None,
       search_items: Vec::new(),
@@ -179,7 +273,9 @@ impl DshState {
     self.wake = Some(wake.clone());
     if let Some(config) = self.pending.take() {
       self.config = Some(config.clone());
-      self.events = Some(transport::spawn(config, wake));
+      let connection = transport::spawn(config, wake);
+      self.events = Some(connection.events);
+      self.shared = Some(connection.shared);
     }
   }
 
@@ -226,7 +322,7 @@ impl DshState {
     if query.is_empty() {
       return;
     }
-    let Some(config) = self.config.clone() else {
+    let (Some(config), Some(shared)) = (self.config.clone(), self.shared.clone()) else {
       self.search_error = "no host connection".to_owned();
       return;
     };
@@ -234,7 +330,7 @@ impl DshState {
     let (tx, rx) = channel();
     self.search_rx = Some(rx);
     thread::spawn(move || {
-      let result = transport::search_sessions(&config, &query);
+      let result = transport::search_sessions(&shared, &config.base, &query);
       let _ = tx.send((seq, result));
     });
   }
@@ -481,9 +577,305 @@ impl DshState {
     true
   }
 
+  /// The draft of the selected Session, or the shared empty draft.
+  fn draft(&self) -> &TextEdit {
+    self
+      .selected
+      .as_ref()
+      .and_then(|session| self.drafts.get(session))
+      .unwrap_or(&self.empty_draft)
+  }
+
+  fn draft_mut(&mut self) -> &mut TextEdit {
+    match self.selected.clone() {
+      Some(session) => self
+        .drafts
+        .entry(session)
+        .or_insert_with(|| TextEdit::new("")),
+      None => &mut self.empty_draft,
+    }
+  }
+
+  fn uploading_for(&self, session: &str) -> bool {
+    self
+      .uploading
+      .get(session)
+      .is_some_and(|items| !items.is_empty())
+  }
+
+  /// Whether a prompt can be sent now.
+  fn can_send(&self) -> bool {
+    matches!(self.conn, Conn::Ready { .. })
+      && self
+        .selected
+        .as_deref()
+        .is_some_and(|session| !self.uploading_for(session))
+      && self.send_in_flight.is_none()
+  }
+
+  /// Sends the selected Session's draft and uploaded attachments as one prompt.
+  fn try_send_prompt(&mut self) {
+    if !self.can_send() {
+      return;
+    }
+    let Some(session) = self.selected.clone() else {
+      return;
+    };
+    let text = self.draft().text.trim().to_owned();
+    let receipts: Option<Vec<String>> = self
+      .receipts
+      .get(&session)
+      .map(|items| items.iter().cloned().collect::<Option<Vec<_>>>())
+      .unwrap_or_else(|| Some(Vec::new()));
+    let Some(receipts) = receipts else {
+      self.send_error = "wait for the upload to finish".to_owned();
+      return;
+    };
+    if text.is_empty() && receipts.is_empty() {
+      return;
+    }
+    let (Some(config), Some(shared)) = (self.config.clone(), self.shared.clone()) else {
+      self.send_error = "not connected".to_owned();
+      return;
+    };
+    let mut content = Vec::new();
+    if !text.is_empty() {
+      content.push(serde_json::json!({ "type": "text", "text": text }));
+    }
+    for receipt in &receipts {
+      content.push(serde_json::json!({ "type": "file", "receiptId": receipt }));
+    }
+    self.request_seq += 1;
+    // The Host drops a prompt whose `requestId` matches an earlier accepted prompt in the Session
+    // log, so the id carries a per-run nonce.
+    let request_id = format!("rune-{:x}-{}", self.nonce, self.request_seq);
+    let tx = self.prompt_tx.clone();
+    let wake = self.wake.clone();
+    self.send_in_flight = Some(session.clone());
+    self.sent_text = self.draft().text.clone();
+    self.sent_receipts = receipts.len();
+    self.send_error.clear();
+    thread::spawn(move || {
+      let result = transport::prompt(
+        &shared,
+        &config.base,
+        &request_id,
+        &session,
+        Value::Array(content),
+      );
+      let _ = tx.send(result);
+      if let Some(wake) = wake {
+        (wake)();
+      }
+    });
+  }
+
+  /// Starts an upload worker for one picked file.
+  fn start_upload(&mut self, path: PathBuf) {
+    let Some(name) = path
+      .file_name()
+      .and_then(|name| name.to_str())
+      .map(str::to_owned)
+    else {
+      self.send_error = "the file has no name".to_owned();
+      return;
+    };
+    let (Some(session), Some(config), Some(shared)) = (
+      self.selected.clone(),
+      self.config.clone(),
+      self.shared.clone(),
+    ) else {
+      self.send_error = "select a session before attaching a file".to_owned();
+      return;
+    };
+    self.request_seq += 1;
+    let id = format!("upload-{}", self.request_seq);
+    self
+      .uploading
+      .entry(session.clone())
+      .or_default()
+      .push(Uploading {
+        id: id.clone(),
+        name: name.clone(),
+      });
+    let tx = self.upload_tx.clone();
+    let wake = self.wake.clone();
+    thread::spawn(move || {
+      let result = match std::fs::read(&path) {
+        Ok(bytes) => {
+          let result = transport::upload(&shared, &config.base, &session, &name, &bytes);
+          (bytes, result)
+        }
+        Err(error) => (Vec::new(), Err(format!("cannot read the file: {error}"))),
+      };
+      let _ = tx.send(UploadDone {
+        id,
+        session,
+        mime: mime_for(&name),
+        name,
+        bytes: Arc::from(result.0),
+        result: result.1,
+      });
+      if let Some(wake) = wake {
+        (wake)();
+      }
+    });
+  }
+
+  /// Sends one `$events/result` reply for `event_id`.
+  fn send_outcome(&mut self, event_id: &str, outcome: Value) -> Result<(), String> {
+    let (Some(config), Some(shared)) = (self.config.clone(), self.shared.clone()) else {
+      return Err("not connected".to_owned());
+    };
+    let Some(client_id) = shared.client_id().filter(|id| !id.is_empty()) else {
+      return Err("the event stream is not ready".to_owned());
+    };
+    let tx = self.reply_tx.clone();
+    let wake = self.wake.clone();
+    let id = event_id.to_owned();
+    thread::spawn(move || {
+      let result = transport::answer_event(&shared, &config.base, &client_id, &id, outcome);
+      let _ = tx.send((id, result));
+      if let Some(wake) = wake {
+        (wake)();
+      }
+    });
+    Ok(())
+  }
+
+  /// Answers one queued waterfall; `None` suppresses the reply.
+  fn reply(&mut self, id: &str, outcome: Option<Value>) {
+    let Some(outcome) = outcome else {
+      return;
+    };
+    let Some(index) = self.interactions.iter().position(|item| item.id == id) else {
+      return;
+    };
+    if self.interactions[index].responding {
+      return;
+    }
+    self.interactions[index].responding = true;
+    if let Err(error) = self.send_outcome(id, outcome) {
+      if let Some(item) = self.interactions.iter_mut().find(|item| item.id == id) {
+        item.responding = false;
+      }
+      self.follow_error = error;
+    }
+  }
+
+  /// Drops one pending waterfall and its dock form state.
+  fn drop_interaction(&mut self, id: &str) {
+    self.interactions.retain(|item| item.id != id);
+    self.dock.forget(id);
+  }
+
+  /// Delegates the permission the dock is showing to the next answerer.
+  pub fn delegate_shown(&mut self) {
+    if let Some(pending) = session_view::dock::permission::asked(self) {
+      let id = pending.id().to_owned();
+      self.reply(&id, Some(interaction::next_outcome()));
+    }
+  }
+
+  /// Applies composer, upload, reply, and cancel worker results.
+  fn poll_composer(&mut self) -> bool {
+    let mut changed = false;
+
+    while let Ok(result) = self.prompt_rx.try_recv() {
+      changed = true;
+      let Some(session) = self.send_in_flight.take() else {
+        continue;
+      };
+      match result {
+        Ok(()) => {
+          if let Some(draft) = self.drafts.get_mut(&session)
+            && let Some(rest) = draft.text.strip_prefix(&self.sent_text)
+          {
+            draft.text = rest.trim_start().to_owned();
+          }
+          let sent = self.sent_receipts;
+          if let Some(list) = self.attachments.get_mut(&session)
+            && sent <= list.len()
+          {
+            list.drain(..sent);
+          }
+          if let Some(list) = self.receipts.get_mut(&session)
+            && sent <= list.len()
+          {
+            list.drain(..sent);
+          }
+          self.sent_text.clear();
+          self.sent_receipts = 0;
+          self.send_error.clear();
+        }
+        Err(error) => self.send_error = error.to_string(),
+      }
+    }
+
+    while let Ok(done) = self.upload_rx.try_recv() {
+      changed = true;
+      let still_wanted = self.uploading.get_mut(&done.session).is_some_and(|items| {
+        let before = items.len();
+        items.retain(|item| item.id != done.id);
+        items.len() != before
+      });
+      if !still_wanted {
+        // The user cancelled this upload, so a late receipt must not attach.
+        continue;
+      }
+      match done.result {
+        Ok(receipt) => {
+          self
+            .attachments
+            .entry(done.session.clone())
+            .or_default()
+            .push(Attachment {
+              mime: done.mime,
+              name: done.name,
+              bytes: done.bytes,
+              media: None,
+            });
+          self
+            .receipts
+            .entry(done.session)
+            .or_default()
+            .push(Some(receipt));
+          self.send_error.clear();
+        }
+        Err(error) => self.send_error = error,
+      }
+    }
+
+    while let Ok((id, result)) = self.reply_rx.try_recv() {
+      changed = true;
+      match result {
+        Ok(()) => {
+          self.drop_interaction(&id);
+          self.follow_error.clear();
+        }
+        Err(error) => {
+          if let Some(item) = self.interactions.iter_mut().find(|item| item.id == id) {
+            item.responding = false;
+          }
+          self.follow_error = error.to_string();
+        }
+      }
+    }
+
+    while let Ok(result) = self.cancel_rx.try_recv() {
+      changed = true;
+      if let Err(error) = result {
+        self.send_error = error.to_string();
+      }
+    }
+
+    changed
+  }
+
   /// Drains transport, follow, and search events; returns whether anything changed.
   pub(crate) fn poll_network(&mut self) -> bool {
     let mut changed = false;
+    changed |= self.poll_composer();
     let events = self.events.take();
     if let Some(events) = &events {
       while let Ok(event) = events.try_recv() {
@@ -538,22 +930,87 @@ impl DshState {
     match event {
       Event::Ready { home } => {
         self.last_error.clear();
+        self.clear_interactions();
         self.conn = Conn::Ready { home };
       }
       Event::Sessions(sessions) => {
         self.last_error.clear();
         self.sessions = sessions;
       }
+      Event::Waterfall {
+        event,
+        event_id,
+        request,
+      } => {
+        let incoming = Interaction {
+          event,
+          id: event_id.clone(),
+          request,
+          responding: false,
+        };
+        if !incoming.is_known() || incoming.pending("").is_none() {
+          // Delegate events this client cannot answer so another answerer in the chain can.
+          let _ = self.send_outcome(&event_id, interaction::next_outcome());
+          return;
+        }
+        if let Some(existing) = self
+          .interactions
+          .iter_mut()
+          .find(|item| item.id == event_id)
+        {
+          // A replayed generation resends the same id; keep the queue position.
+          existing.request = incoming.request;
+        } else {
+          self.interactions.push(incoming);
+        }
+      }
+      Event::Cancelled { event_id } => self.drop_interaction(&event_id),
       Event::AuthRequired(message) => self.conn = Conn::AuthRequired(message),
       Event::Refused(message) => self.conn = Conn::Refused(message),
       Event::Reconnecting(message) => {
         self.last_error = message;
+        // The Host redelivers only still-pending waterfalls on the next generation.
+        self.clear_interactions();
         if !matches!(self.conn, Conn::AuthRequired(_) | Conn::Refused(_)) {
           self.conn = Conn::Connecting;
         }
       }
     }
   }
+
+  /// Drops every pending waterfall and its dock form state.
+  fn clear_interactions(&mut self) {
+    for item in self.interactions.drain(..) {
+      self.dock.forget(&item.id);
+    }
+  }
+}
+
+/// A per-run value mixed into client-minted ids so a restart cannot repeat one.
+pub(crate) fn process_nonce() -> u128 {
+  let nanos = std::time::SystemTime::now()
+    .duration_since(std::time::UNIX_EPOCH)
+    .map(|elapsed| elapsed.as_nanos())
+    .unwrap_or(0);
+  nanos ^ ((u128::from(std::process::id())) << 96)
+}
+
+/// Guesses a media type from a file name for the composer chip.
+fn mime_for(name: &str) -> String {
+  let lower = name.to_lowercase();
+  let ext = lower.rsplit('.').next().unwrap_or_default();
+  match ext {
+    "png" => "image/png",
+    "jpg" | "jpeg" => "image/jpeg",
+    "gif" => "image/gif",
+    "webp" => "image/webp",
+    "pdf" => "application/pdf",
+    "json" => "application/json",
+    "md" => "text/markdown",
+    "txt" => "text/plain",
+    _ => "application/octet-stream",
+  }
+  .to_owned()
 }
 
 fn arg(name: &str) -> Option<String> {
@@ -646,6 +1103,305 @@ impl TimelineHost for DshState {
   session_view::delegate_view_state!(view);
 }
 
+impl ComposerHost for DshState {
+  fn composer_edit(&self) -> &TextEdit {
+    self.draft()
+  }
+
+  fn composer_edit_mut(&mut self) -> &mut TextEdit {
+    self.draft_mut()
+  }
+
+  fn composer_send(&mut self, _tx: &mut rune::Tx) {
+    if !matches!(self.conn, Conn::Ready { .. }) {
+      self.send_error = "not connected".to_owned();
+      return;
+    }
+    let Some(session) = self.selected.clone() else {
+      self.send_error = "select a session first".to_owned();
+      return;
+    };
+    if self.send_in_flight.is_some() {
+      return;
+    }
+    if self.uploading_for(&session) {
+      self.send_error = "wait for the upload to finish".to_owned();
+      return;
+    }
+    self.try_send_prompt();
+  }
+
+  fn composer_stop(&mut self, _tx: &mut rune::Tx) {
+    let (Some(session), Some(config), Some(shared)) = (
+      self.selected.clone(),
+      self.config.clone(),
+      self.shared.clone(),
+    ) else {
+      self.send_error = "not connected".to_owned();
+      return;
+    };
+    let tx = self.cancel_tx.clone();
+    let wake = self.wake.clone();
+    thread::spawn(move || {
+      let result = transport::cancel(&shared, &config.base, &session);
+      let _ = tx.send(result);
+      if let Some(wake) = wake {
+        (wake)();
+      }
+    });
+  }
+
+  fn composer_attachments(&self) -> &[Attachment] {
+    self
+      .selected
+      .as_ref()
+      .and_then(|session| self.attachments.get(session))
+      .map(Vec::as_slice)
+      .unwrap_or(&[])
+  }
+
+  fn composer_remove_attachment(&mut self, identity: &str) {
+    let Some(session) = self.selected.clone() else {
+      return;
+    };
+    let Some(list) = self.attachments.get_mut(&session) else {
+      return;
+    };
+    let Some(index) = list
+      .iter()
+      .position(|attachment| session_view::images::identity(attachment) == identity)
+    else {
+      return;
+    };
+    list.remove(index);
+    if let Some(receipts) = self.receipts.get_mut(&session)
+      && index < receipts.len()
+    {
+      receipts.remove(index);
+    }
+  }
+
+  fn composer_pick_attachment(&mut self, tx: &mut rune::Tx) {
+    let options = rune::FileDialogOptions {
+      title: "Attach a file".to_owned(),
+      ..Default::default()
+    };
+    tx.open_file(options, |state: &mut DshState, result, _tx| {
+      if let Ok(Some(path)) = result {
+        state.start_upload(path);
+      }
+    });
+  }
+
+  fn composer_uploading(&self) -> Vec<(String, String, u32)> {
+    self
+      .selected
+      .as_ref()
+      .and_then(|session| self.uploading.get(session))
+      .map(|items| {
+        items
+          .iter()
+          .map(|item| (item.id.clone(), item.name.clone(), 0))
+          .collect()
+      })
+      .unwrap_or_default()
+  }
+
+  fn composer_cancel_upload(&mut self, id: &str) {
+    for items in self.uploading.values_mut() {
+      items.retain(|item| item.id != id);
+    }
+  }
+
+  fn composer_face(&self, p: &session_view::palette::Pal) -> Option<Vec<rune::El>> {
+    session_view::dock::face(self, p)
+  }
+
+  fn composer_face_bare(&self) -> bool {
+    session_view::dock::bare(self)
+  }
+
+  fn composer_face_transition(&self) -> rune::Transition {
+    session_view::dock::face_transition(&self.knobs)
+  }
+}
+
+impl DockHost for DshState {
+  fn dock(&self) -> &Dock {
+    &self.dock
+  }
+
+  fn dock_mut(&mut self) -> &mut Dock {
+    &mut self.dock
+  }
+
+  fn dock_pending(&self, id: &str) -> Vec<Pending> {
+    self
+      .interactions
+      .iter()
+      .filter_map(|item| item.pending(id))
+      .collect()
+  }
+
+  fn dock_parent(&self, _id: &str) -> Option<String> {
+    None
+  }
+
+  fn dock_permission_menu(&self, _id: &str, trigger: rune::El) -> rune::El {
+    trigger
+  }
+
+  fn dock_automation_schedule(&self, _trigger: &opencode_kit::model::AutomationTrigger) -> String {
+    String::new()
+  }
+
+  fn dock_reply_permission(&mut self, id: &str, decision: &str) {
+    let outcome = interaction::approval_outcome(decision);
+    self.reply(id, outcome);
+  }
+
+  fn dock_submit_form(&mut self, id: &str) {
+    let Some(request) = self
+      .interactions
+      .iter()
+      .find(|item| item.id == id)
+      .map(|item| item.request.clone())
+    else {
+      return;
+    };
+    let answer = interaction::question_answer(&self.dock, id, &request);
+    self.reply(
+      id,
+      Some(serde_json::json!({ "kind": "result", "value": answer })),
+    );
+  }
+
+  fn dock_dismiss_form(&mut self, id: &str) {
+    self.reply(id, Some(interaction::next_outcome()));
+  }
+
+  fn dock_waiting(&self, id: &str) -> bool {
+    self.interactions.iter().any(|item| item.id == id)
+  }
+
+  fn dock_busy(&self, id: &str) -> bool {
+    self
+      .interactions
+      .iter()
+      .find(|item| item.id == id)
+      .is_some_and(|item| item.responding)
+  }
+}
+
+/// Installs a finished tool call for the `tools` scene.
+pub fn install_tools(state: &mut DshState) {
+  let session = "ses_tools_fixture";
+  state.selected = Some(session.to_owned());
+  state.conn = Conn::Ready {
+    home: "/work/deepseek-harness".to_owned(),
+  };
+  state
+    .transcripts
+    .insert(session.to_owned(), SessionTranscript::start(session));
+  let now = NOW_MS_BASE;
+  let events = vec![
+    adapter::Event {
+      ty: "session.prompted",
+      data: serde_json::json!({
+        "sessionID": session,
+        "messageID": "msg_tools_user",
+        "text": "Run the test suite.",
+        "time": { "created": now },
+      }),
+    },
+    adapter::Event {
+      ty: "session.step.started",
+      data: serde_json::json!({
+        "sessionID": session,
+        "assistantMessageID": "msg_tools_assistant",
+        "started": now + 1_000,
+      }),
+    },
+    adapter::Event {
+      ty: "session.text.ended",
+      data: serde_json::json!({
+        "sessionID": session,
+        "assistantMessageID": "msg_tools_assistant",
+        "ordinal": 0,
+        "text": "Running the tests now.",
+      }),
+    },
+    adapter::Event {
+      ty: "session.tool.called",
+      data: serde_json::json!({
+        "sessionID": session,
+        "assistantMessageID": "msg_tools_assistant",
+        "id": "call-1",
+        "name": "shell",
+        "input": { "command": "cargo test" },
+      }),
+    },
+    adapter::Event {
+      ty: "session.tool.success",
+      data: serde_json::json!({
+        "sessionID": session,
+        "assistantMessageID": "msg_tools_assistant",
+        "id": "call-1",
+        "content": [{ "type": "text", "text": "12 passed" }],
+        "metadata": { "exitCode": 0 },
+      }),
+    },
+    adapter::Event {
+      ty: "session.step.ended",
+      data: serde_json::json!({
+        "sessionID": session,
+        "assistantMessageID": "msg_tools_assistant",
+        "eventCreated": now + 1_400,
+      }),
+    },
+  ];
+  let transcript = state.transcript_mut(session);
+  transcript.dropped += adapter::apply_all(&mut transcript.model, events, now) as u64;
+}
+
+/// Installs a pending approval request for the `approval` scene.
+pub fn install_approval(state: &mut DshState) {
+  install_fixture(state);
+  state.conn = Conn::Ready {
+    home: "/work/deepseek-harness".to_owned(),
+  };
+  state.interactions.push(Interaction {
+    event: interaction::APPROVAL.to_owned(),
+    id: "evt-approval".to_owned(),
+    request: serde_json::json!({
+      "toolName": "shell",
+      "callId": "call-1",
+      "reason": "Run the test suite",
+    }),
+    responding: false,
+  });
+}
+
+/// Installs a pending user question for the `question` scene.
+pub fn install_question(state: &mut DshState) {
+  install_fixture(state);
+  state.conn = Conn::Ready {
+    home: "/work/deepseek-harness".to_owned(),
+  };
+  state.interactions.push(Interaction {
+    event: interaction::QUESTIONS.to_owned(),
+    id: "evt-question".to_owned(),
+    request: serde_json::json!({
+      "questions": [{
+        "id": "q1",
+        "question": "Which target should the build use?",
+        "options": [{ "label": "debug" }, { "label": "release" }],
+      }],
+    }),
+    responding: false,
+  });
+}
+
 /// The scaffold timeline fixture, installed into the transcript map.
 pub fn install_fixture(state: &mut DshState) {
   state.selected = Some(SESSION_ID.to_owned());
@@ -722,17 +1478,24 @@ mod tests {
   use super::*;
   use opencode_kit::model::{Message, Part};
   use serde_json::{Value, json};
+  use std::sync::atomic::{AtomicU64, Ordering};
   use std::sync::mpsc::channel;
 
-  const SESSION: &str = "ses_live_test";
+  static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
 
+  /// A state with its own Session id, so parallel tests never share `opencode-kit` stream marks.
   fn state() -> DshState {
+    let session = format!("ses_test_{}", NEXT_SESSION.fetch_add(1, Ordering::Relaxed));
     let mut state = DshState::fresh();
-    state.selected = Some(SESSION.to_owned());
+    state.selected = Some(session.clone());
     state
       .transcripts
-      .insert(SESSION.to_owned(), SessionTranscript::start(SESSION));
+      .insert(session.clone(), SessionTranscript::start(&session));
     state
+  }
+
+  fn session(state: &DshState) -> String {
+    state.selected.clone().expect("selected session")
   }
 
   fn rendered(state: &DshState) -> String {
@@ -756,7 +1519,7 @@ mod tests {
     out
   }
 
-  fn user_event() -> Value {
+  fn user_event(session: &str) -> Value {
     json!({
       "type": "event",
       "event": {
@@ -764,7 +1527,7 @@ mod tests {
         "time": NOW_MS_BASE,
         "type": "user/message",
         "data": {
-          "id": "msg_user",
+          "id": format!("msg_user_{session}"),
           "role": "user",
           "source": { "kind": "user" },
           "content": [{ "type": "text", "text": "Explain the retry backoff." }],
@@ -773,11 +1536,11 @@ mod tests {
     })
   }
 
-  fn baseline() -> Value {
+  fn baseline(session: &str) -> Value {
     json!({
       "revision": 2,
       "activeAttempt": {
-        "attemptId": "attempt-live",
+        "attemptId": format!("attempt-{session}"),
         "startedAfterSeq": 1,
         "turn": 1,
         "step": 1,
@@ -793,10 +1556,10 @@ mod tests {
     })
   }
 
-  fn chunk_frame(revision: u64, index: u64, text: &str) -> Value {
+  fn chunk_frame(session: &str, revision: u64, index: u64, text: &str) -> Value {
     json!({
       "type": "chunk",
-      "attemptId": "attempt-live",
+      "attemptId": format!("attempt-{session}"),
       "revision": revision,
       "index": index,
       "time": NOW_MS_BASE + 10,
@@ -804,14 +1567,25 @@ mod tests {
     })
   }
 
+  fn end_frame(session: &str, revision: u64, index: u64, outcome: Value) -> Value {
+    json!({
+      "type": "end",
+      "attemptId": format!("attempt-{session}"),
+      "revision": revision,
+      "index": index,
+      "outcome": outcome,
+    })
+  }
+
   fn snapshot(state: &mut DshState) {
+    let session = session(state);
     let opened = state.handle_follow(
-      SESSION,
+      &session,
       FollowEvent::Snapshot {
-        records: vec![user_event()],
+        records: vec![user_event(&session)],
         cursor: 1,
         has_more: false,
-        baseline: Some(baseline()),
+        baseline: Some(baseline(&session)),
       },
     );
     assert!(!opened, "a valid snapshot needs no reopen");
@@ -825,10 +1599,11 @@ mod tests {
     assert!(text.contains("Explain the retry backoff."), "{text}");
     assert!(text.contains("The backoff doubles from 250 ms "), "{text}");
 
+    let session = session(&state);
     let opened = state.handle_follow(
-      SESSION,
+      &session,
       FollowEvent::Frame {
-        frame: chunk_frame(3, 2, " Only a revoked cookie halts."),
+        frame: chunk_frame(&session, 3, 2, " Only a revoked cookie halts."),
       },
     );
     assert!(!opened);
@@ -843,10 +1618,11 @@ mod tests {
   fn settlement_is_staged_until_its_end_frame() {
     let mut state = state();
     snapshot(&mut state);
+    let session = session(&state);
     state.handle_follow(
-      SESSION,
+      &session,
       FollowEvent::Frame {
-        frame: chunk_frame(3, 2, " Only a revoked cookie halts."),
+        frame: chunk_frame(&session, 3, 2, " Only a revoked cookie halts."),
       },
     );
     let settlement = json!({
@@ -857,14 +1633,14 @@ mod tests {
         "turn": 1,
         "step": 1,
         "message": {
-          "id": "msg_durable",
+          "id": format!("msg_durable_{session}"),
           "role": "assistant",
           "source": { "kind": "model" },
           "content": [{ "type": "text", "text": "The backoff doubles from 250 ms up to 10 s. Only a revoked cookie halts." }],
         },
       },
     });
-    assert!(!state.handle_follow(SESSION, FollowEvent::Entry { event: settlement }));
+    assert!(!state.handle_follow(&session, FollowEvent::Entry { event: settlement }));
     // The durable entry is staged: the streaming text is unchanged until the end frame.
     assert!(
       rendered(&state).contains("Only a revoked cookie halts."),
@@ -877,14 +1653,13 @@ mod tests {
       rendered(&state)
     );
 
-    let end = json!({
-      "type": "end",
-      "attemptId": "attempt-live",
-      "revision": 4,
-      "index": 3,
-      "outcome": { "kind": "committed", "eventType": "assistant/message", "seq": 2 },
-    });
-    assert!(!state.handle_follow(SESSION, FollowEvent::Frame { frame: end }));
+    let end = end_frame(
+      &session,
+      4,
+      3,
+      json!({ "kind": "committed", "eventType": "assistant/message", "seq": 2 }),
+    );
+    assert!(!state.handle_follow(&session, FollowEvent::Frame { frame: end }));
     let text = rendered(&state);
     assert!(text.contains("up to 10 s."), "{text}");
     assert!(text.contains("Only a revoked cookie halts."), "{text}");
@@ -894,31 +1669,27 @@ mod tests {
   fn abandoned_attempt_reopens_for_a_clean_baseline() {
     let mut state = state();
     snapshot(&mut state);
+    let session = session(&state);
     state.handle_follow(
-      SESSION,
+      &session,
       FollowEvent::Frame {
-        frame: chunk_frame(3, 2, "partial"),
+        frame: chunk_frame(&session, 3, 2, "partial"),
       },
     );
-    let end = json!({
-      "type": "end",
-      "attemptId": "attempt-live",
-      "revision": 4,
-      "index": 3,
-      "outcome": { "kind": "abandoned" },
-    });
-    assert!(state.handle_follow(SESSION, FollowEvent::Frame { frame: end }));
+    let end = end_frame(&session, 4, 3, json!({ "kind": "abandoned" }));
+    assert!(state.handle_follow(&session, FollowEvent::Frame { frame: end }));
   }
 
   #[test]
   fn revision_gap_reopens_without_rendering() {
     let mut state = state();
     snapshot(&mut state);
+    let session = session(&state);
     let before = rendered(&state);
     let opened = state.handle_follow(
-      SESSION,
+      &session,
       FollowEvent::Frame {
-        frame: chunk_frame(9, 2, "never rendered"),
+        frame: chunk_frame(&session, 9, 2, "never rendered"),
       },
     );
     assert!(opened);
@@ -929,21 +1700,22 @@ mod tests {
   fn durable_gap_reopens() {
     let mut state = state();
     snapshot(&mut state);
+    let session = session(&state);
     let event = json!({
       "seq": 4,
       "time": NOW_MS_BASE,
       "type": "user/message",
       "data": {
-        "id": "msg_gap",
+        "id": format!("msg_gap_{session}"),
         "role": "user",
         "source": { "kind": "user" },
         "content": [{ "type": "text", "text": "lost" }],
       },
     });
-    assert!(state.handle_follow(SESSION, FollowEvent::Entry { event }));
+    assert!(state.handle_follow(&session, FollowEvent::Entry { event }));
   }
 
-  fn step_end(seq: u64) -> serde_json::Value {
+  fn step_end(seq: u64) -> Value {
     json!({
       "type": "event",
       "event": { "seq": seq, "time": NOW_MS_BASE, "type": "step/end", "data": { "turn": 1, "step": 1 } },
@@ -954,8 +1726,9 @@ mod tests {
   fn rebuilt_snapshot_ignores_the_previous_step_identity() {
     let mut state = state();
     snapshot(&mut state);
+    let session = session(&state);
     let records = vec![
-      user_event(),
+      user_event(&session),
       json!({
         "type": "event",
         "event": {
@@ -968,7 +1741,7 @@ mod tests {
       step_end(3),
     ];
     let opened = state.handle_follow(
-      SESSION,
+      &session,
       FollowEvent::Snapshot {
         records,
         cursor: 3,
@@ -981,7 +1754,7 @@ mod tests {
     assert!(text.contains("Explain the retry backoff."), "{text}");
     assert!(!text.contains("Only a revoked cookie halts"), "{text}");
     assert_eq!(
-      state.transcripts[SESSION].dropped, 0,
+      state.transcripts[&session].dropped, 0,
       "a stale step identity must not be applied to the rebuilt transcript"
     );
   }
@@ -990,10 +1763,11 @@ mod tests {
   fn retried_attempt_restarts_ordinals_and_opens_on_an_empty_delta() {
     let mut state = state();
     snapshot(&mut state);
+    let session = session(&state);
     state.handle_follow(
-      SESSION,
+      &session,
       FollowEvent::Frame {
-        frame: chunk_frame(3, 2, "draft"),
+        frame: chunk_frame(&session, 3, 2, "draft"),
       },
     );
     let settlement = json!({
@@ -1005,32 +1779,32 @@ mod tests {
         "turn": 1,
         "step": 1,
         "message": {
-          "id": "msg_first",
+          "id": format!("msg_first_{session}"),
           "role": "assistant",
           "source": { "kind": "model" },
           "content": [{ "type": "text", "text": "first" }],
         },
       },
     });
-    state.handle_follow(SESSION, FollowEvent::Entry { event: settlement });
+    state.handle_follow(&session, FollowEvent::Entry { event: settlement });
     state.handle_follow(
-      SESSION,
+      &session,
       FollowEvent::Frame {
-        frame: json!({
-          "type": "end",
-          "attemptId": "attempt-live",
-          "revision": 4,
-          "index": 3,
-          "outcome": { "kind": "committed", "eventType": "assistant/message", "seq": 2 },
-        }),
+        frame: end_frame(
+          &session,
+          4,
+          3,
+          json!({ "kind": "committed", "eventType": "assistant/message", "seq": 2 }),
+        ),
       },
     );
+    let second = format!("attempt-2-{session}");
     state.handle_follow(
-      SESSION,
+      &session,
       FollowEvent::Frame {
         frame: json!({
           "type": "start",
-          "attemptId": "attempt-2",
+          "attemptId": second,
           "revision": 5,
           "startedAfterSeq": 2,
           "turn": 2,
@@ -1039,11 +1813,11 @@ mod tests {
       },
     );
     state.handle_follow(
-      SESSION,
+      &session,
       FollowEvent::Frame {
         frame: json!({
           "type": "chunk",
-          "attemptId": "attempt-2",
+          "attemptId": second,
           "revision": 6,
           "index": 0,
           "time": NOW_MS_BASE + 30,
@@ -1052,11 +1826,11 @@ mod tests {
       },
     );
     state.handle_follow(
-      SESSION,
+      &session,
       FollowEvent::Frame {
         frame: json!({
           "type": "chunk",
-          "attemptId": "attempt-2",
+          "attemptId": second,
           "revision": 7,
           "index": 1,
           "time": NOW_MS_BASE + 31,
@@ -1066,17 +1840,18 @@ mod tests {
     );
     let text = rendered(&state);
     assert!(text.contains("retry text"), "{text}");
-    assert_eq!(state.transcripts[SESSION].dropped, 0);
+    assert_eq!(state.transcripts[&session].dropped, 0);
   }
 
   #[test]
   fn settlement_replaces_the_streaming_message_in_place() {
     let mut state = state();
     snapshot(&mut state);
+    let session = session(&state);
     state.handle_follow(
-      SESSION,
+      &session,
       FollowEvent::Frame {
-        frame: chunk_frame(3, 2, "draft"),
+        frame: chunk_frame(&session, 3, 2, "draft"),
       },
     );
     let settlement = json!({
@@ -1088,24 +1863,23 @@ mod tests {
         "turn": 1,
         "step": 1,
         "message": {
-          "id": "msg_durable",
+          "id": format!("msg_durable_{session}"),
           "role": "assistant",
           "source": { "kind": "model" },
           "content": [{ "type": "text", "text": "settled" }],
         },
       },
     });
-    state.handle_follow(SESSION, FollowEvent::Entry { event: settlement });
+    state.handle_follow(&session, FollowEvent::Entry { event: settlement });
     state.handle_follow(
-      SESSION,
+      &session,
       FollowEvent::Frame {
-        frame: json!({
-          "type": "end",
-          "attemptId": "attempt-live",
-          "revision": 4,
-          "index": 3,
-          "outcome": { "kind": "committed", "eventType": "assistant/message", "seq": 2 },
-        }),
+        frame: end_frame(
+          &session,
+          4,
+          3,
+          json!({ "kind": "committed", "eventType": "assistant/message", "seq": 2 }),
+        ),
       },
     );
     let assistant = state
@@ -1123,6 +1897,7 @@ mod tests {
   fn edited_settlement_renders_without_staging() {
     let mut state = state();
     snapshot(&mut state);
+    let session = session(&state);
     let edited = json!({
       "seq": 2,
       "time": NOW_MS_BASE + 20,
@@ -1132,31 +1907,32 @@ mod tests {
         "turn": 1,
         "step": 1,
         "message": {
-          "id": "msg_edited",
+          "id": format!("msg_edited_{session}"),
           "role": "assistant",
           "source": { "kind": "model" },
           "content": [{ "type": "text", "text": "edited" }],
         },
       },
     });
-    assert!(!state.handle_follow(SESSION, FollowEvent::Entry { event: edited }));
+    assert!(!state.handle_follow(&session, FollowEvent::Entry { event: edited }));
     assert!(rendered(&state).contains("edited"), "{}", rendered(&state));
   }
 
   #[test]
   fn reopen_budget_bounds_a_failing_stream() {
     let mut state = state();
+    let session = session(&state);
     state.follow = Some(follow::open(
       Config {
         base: "http://127.0.0.1:1".to_owned(),
         token: "unused".to_owned(),
       },
-      SESSION.to_owned(),
+      session.clone(),
       std::sync::Arc::new(|| {}),
       None,
     ));
     state.reopen_attempts = REOPEN_LIMIT;
-    assert!(state.handle_follow(SESSION, FollowEvent::Closed));
+    assert!(state.handle_follow(&session, FollowEvent::Closed));
     assert!(state.reopen_follow());
     assert!(state.follow_error.contains("select the session again"));
     assert_eq!(state.reopen_attempts, REOPEN_LIMIT);
@@ -1169,14 +1945,477 @@ mod tests {
   #[test]
   fn selecting_the_dead_session_retries() {
     let mut state = state();
+    let session = session(&state);
     state.reopen_attempts = REOPEN_LIMIT;
     assert!(state.reopen_follow());
     assert!(state.follow_error.contains("select the session again"));
-    state.select(SESSION);
+    state.select(&session);
     assert_eq!(state.reopen_attempts, 0);
     assert!(state.follow_error.is_empty());
   }
 
+  fn ready_state() -> DshState {
+    let mut state = state();
+    state.conn = Conn::Ready {
+      home: "/home".to_owned(),
+    };
+    state.config = Some(Config {
+      base: "http://127.0.0.1:1".to_owned(),
+      token: "unused".to_owned(),
+    });
+    state.shared = Some(transport::Shared::default());
+    state
+  }
+
+  #[test]
+  fn prompt_clears_the_draft_only_on_acceptance() {
+    let mut state = ready_state();
+    let session_id = session(&state);
+    state.draft_mut().text = "hello".to_owned();
+    state.send_in_flight = Some(session_id);
+    state.sent_text = "hello".to_owned();
+    state.prompt_tx.send(Ok(())).unwrap();
+    state.poll_network();
+    assert!(
+      state.draft().text.is_empty(),
+      "accepted send clears the draft"
+    );
+    assert!(state.send_in_flight.is_none());
+
+    state.draft_mut().text = "keep me".to_owned();
+    state.send_in_flight = Some(session(&state));
+    state.sent_text = "keep me".to_owned();
+    state
+      .prompt_tx
+      .send(Err(transport::RpcError::Remote {
+        code: "gateway/bad-request".to_owned(),
+        message: "no".to_owned(),
+      }))
+      .unwrap();
+    state.poll_network();
+    assert_eq!(
+      state.draft().text,
+      "keep me",
+      "a failed send keeps the draft"
+    );
+    assert!(state.send_error.contains("gateway/bad-request"));
+    assert!(state.send_in_flight.is_none());
+  }
+
+  #[test]
+  fn duplicate_submit_is_ignored() {
+    let mut state = ready_state();
+    state.draft_mut().text = "again".to_owned();
+    state.send_in_flight = Some(session(&state));
+    state.try_send_prompt();
+    assert_eq!(
+      state.request_seq, 0,
+      "no second prompt while one is in flight"
+    );
+  }
+
+  #[test]
+  fn send_requires_a_ready_connection() {
+    let mut state = state();
+    state.draft_mut().text = "hello".to_owned();
+    state.try_send_prompt();
+    assert_eq!(state.request_seq, 0);
+    assert!(state.send_in_flight.is_none());
+  }
+
+  #[test]
+  fn waterfall_queue_dedupes_and_cancels() {
+    let mut state = ready_state();
+    let session = session(&state);
+    let approval = || Event::Waterfall {
+      event: interaction::APPROVAL.to_owned(),
+      event_id: "evt-1".to_owned(),
+      request: json!({ "toolName": "shell" }),
+    };
+    state.apply(approval());
+    state.apply(approval());
+    assert_eq!(state.interactions.len(), 1, "a replayed id keeps one entry");
+    assert_eq!(state.dock_pending(&session).len(), 1);
+    state.apply(Event::Cancelled {
+      event_id: "evt-1".to_owned(),
+    });
+    assert!(state.interactions.is_empty());
+  }
+
+  #[test]
+  fn unknown_waterfalls_are_delegated_not_queued() {
+    let mut state = ready_state();
+    state.apply(Event::Waterfall {
+      event: "other/event".to_owned(),
+      event_id: "evt-9".to_owned(),
+      request: json!({}),
+    });
+    assert!(state.interactions.is_empty());
+  }
+
+  #[test]
+  fn permission_reply_needs_a_live_generation() {
+    let mut state = ready_state();
+    state.apply(Event::Waterfall {
+      event: interaction::APPROVAL.to_owned(),
+      event_id: "evt-1".to_owned(),
+      request: json!({ "toolName": "shell" }),
+    });
+    state.dock_reply_permission("evt-1", "once");
+    assert!(
+      state.follow_error.contains("not ready"),
+      "{}",
+      state.follow_error
+    );
+    assert!(!state.interactions[0].responding);
+  }
+
+  #[test]
+  fn always_decision_is_suppressed() {
+    let mut state = ready_state();
+    state.apply(Event::Waterfall {
+      event: interaction::APPROVAL.to_owned(),
+      event_id: "evt-1".to_owned(),
+      request: json!({ "toolName": "shell" }),
+    });
+    state.dock_reply_permission("evt-1", "always");
+    assert!(state.follow_error.is_empty());
+    assert!(!state.interactions[0].responding);
+  }
+
+  #[test]
+  fn question_submit_needs_a_live_generation() {
+    let mut state = ready_state();
+    state.apply(Event::Waterfall {
+      event: interaction::QUESTIONS.to_owned(),
+      event_id: "evt-2".to_owned(),
+      request: json!({
+        "questions": [{ "id": "q1", "question": "Pick one", "options": [{ "label": "a" }] }],
+      }),
+    });
+    state.dock_submit_form("evt-2");
+    assert!(
+      state.follow_error.contains("not ready"),
+      "{}",
+      state.follow_error
+    );
+  }
+
+  fn live_state(
+    script: Vec<Value>,
+    prompt_delay: std::time::Duration,
+    upload_delay: std::time::Duration,
+  ) -> (DshState, crate::test_host::Requests) {
+    let ws = crate::test_host::fake_ws_events(script);
+    let (base, requests, _) = crate::test_host::fake_api(ws, true, prompt_delay, upload_delay);
+    let mut state = DshState::offline();
+    state.pending = Some(Config {
+      base,
+      token: "good".to_owned(),
+    });
+    state.start(std::sync::Arc::new(|| {}), false);
+    (state, requests)
+  }
+
+  fn pump_until(state: &mut DshState, done: impl Fn(&DshState) -> bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+      state.poll_network();
+      if done(state) {
+        return;
+      }
+      thread::sleep(std::time::Duration::from_millis(5));
+    }
+    state.poll_network();
+    assert!(done(state), "timed out waiting for host progress");
+  }
+
+  fn pump_for(state: &mut DshState, span: std::time::Duration) {
+    let deadline = std::time::Instant::now() + span;
+    while std::time::Instant::now() < deadline {
+      state.poll_network();
+      thread::sleep(std::time::Duration::from_millis(5));
+    }
+    state.poll_network();
+  }
+
+  fn select_fixture(state: &mut DshState) {
+    state.selected = Some("ses_alpha".to_owned());
+    state.transcripts.insert(
+      "ses_alpha".to_owned(),
+      SessionTranscript::start("ses_alpha"),
+    );
+  }
+
+  #[test]
+  fn waterfall_replies_reach_the_host() {
+    let script = vec![
+      json!({
+        "type": "waterfall",
+        "event": interaction::APPROVAL,
+        "eventId": "evt-1",
+        "agentId": "agent-1",
+        "request": { "toolName": "shell", "reason": "run" },
+      }),
+      json!({
+        "type": "waterfall",
+        "event": interaction::QUESTIONS,
+        "eventId": "evt-2",
+        "agentId": "agent-1",
+        "request": { "questions": [{ "id": "q1", "question": "Pick", "options": [{ "label": "a" }] }] },
+      }),
+      json!({
+        "type": "waterfall",
+        "event": "other/event",
+        "eventId": "evt-3",
+        "agentId": "agent-1",
+        "request": {},
+      }),
+    ];
+    let (mut state, requests) =
+      live_state(script, std::time::Duration::ZERO, std::time::Duration::ZERO);
+    select_fixture(&mut state);
+    pump_until(&mut state, |state| {
+      state.interactions.iter().any(|item| item.id == "evt-1")
+        && state.interactions.iter().any(|item| item.id == "evt-2")
+        && state.follow_error.is_empty()
+    });
+    assert!(
+      !state.interactions.iter().any(|item| item.id == "evt-3"),
+      "an unknown waterfall is delegated, not queued"
+    );
+
+    state.dock_reply_permission("evt-1", "once");
+    state
+      .dock
+      .picks
+      .insert("evt-2/q1".to_owned(), vec!["a".to_owned()]);
+    state.dock_submit_form("evt-2");
+    pump_until(&mut state, |state| {
+      state.interactions.is_empty()
+        && crate::test_host::result_args(&requests)
+          .iter()
+          .any(|args| args["eventId"] == "evt-3")
+    });
+
+    let args = crate::test_host::result_args(&requests);
+    let reply = |id: &str| {
+      args
+        .iter()
+        .find(|args| args["eventId"] == id)
+        .cloned()
+        .unwrap_or_else(|| panic!("no reply for {id}: {args:?}"))
+    };
+    let approval = reply("evt-1");
+    assert_eq!(approval["clientId"], "client-1");
+    assert_eq!(approval["outcome"]["value"], "allowed-once");
+    let question = reply("evt-2");
+    assert_eq!(question["outcome"]["value"]["answers"][0]["id"], "q1");
+    assert_eq!(
+      question["outcome"]["value"]["answers"][0]["selected"][0],
+      "a"
+    );
+    let unknown = reply("evt-3");
+    assert_eq!(unknown["outcome"], json!({ "kind": "next" }));
+    assert!(
+      !state.dock.picks.keys().any(|key| key.starts_with("evt-2/")),
+      "answered form state is forgotten"
+    );
+  }
+
+  #[test]
+  fn reject_and_delegate_send_their_outcomes() {
+    let script = vec![
+      json!({
+        "type": "waterfall",
+        "event": interaction::APPROVAL,
+        "eventId": "evt-4",
+        "agentId": "agent-1",
+        "request": { "toolName": "shell" },
+      }),
+      json!({
+        "type": "waterfall",
+        "event": interaction::APPROVAL,
+        "eventId": "evt-5",
+        "agentId": "agent-1",
+        "request": { "toolName": "shell" },
+      }),
+    ];
+    let (mut state, requests) =
+      live_state(script, std::time::Duration::ZERO, std::time::Duration::ZERO);
+    select_fixture(&mut state);
+    pump_until(&mut state, |state| state.interactions.len() == 2);
+    state.dock_reply_permission("evt-4", "reject");
+    state.reply("evt-5", Some(interaction::next_outcome()));
+    pump_until(&mut state, |state| state.interactions.is_empty());
+    let args = crate::test_host::result_args(&requests);
+    let outcome = |id: &str| {
+      args
+        .iter()
+        .find(|args| args["eventId"] == id)
+        .map(|args| args["outcome"].clone())
+        .unwrap_or_else(|| panic!("no reply for {id}"))
+    };
+    assert_eq!(
+      outcome("evt-4"),
+      json!({ "kind": "result", "value": "rejected" })
+    );
+    assert_eq!(outcome("evt-5"), json!({ "kind": "next" }));
+  }
+
+  #[test]
+  fn cancel_frames_drop_the_dock_entry() {
+    let script = vec![
+      json!({
+        "type": "waterfall",
+        "event": interaction::APPROVAL,
+        "eventId": "evt-6",
+        "agentId": "agent-1",
+        "request": { "toolName": "shell" },
+      }),
+      json!({ "type": "cancel", "eventId": "evt-6" }),
+    ];
+    let (mut state, _) = live_state(script, std::time::Duration::ZERO, std::time::Duration::ZERO);
+    select_fixture(&mut state);
+    pump_for(&mut state, std::time::Duration::from_millis(300));
+    assert!(state.interactions.is_empty());
+  }
+
+  #[test]
+  fn reconnect_clears_pending_interactions() {
+    let mut state = ready_state();
+    state.apply(Event::Waterfall {
+      event: interaction::APPROVAL.to_owned(),
+      event_id: "evt-7".to_owned(),
+      request: json!({ "toolName": "shell" }),
+    });
+    assert_eq!(state.interactions.len(), 1);
+    state.apply(Event::Reconnecting("lost".to_owned()));
+    assert!(
+      state.interactions.is_empty(),
+      "a lost generation has no live requests"
+    );
+  }
+
+  #[test]
+  fn send_uses_a_unique_request_id() {
+    let (mut state, requests) =
+      live_state(vec![], std::time::Duration::ZERO, std::time::Duration::ZERO);
+    pump_until(&mut state, |state| matches!(state.conn, Conn::Ready { .. }));
+    select_fixture(&mut state);
+    state.draft_mut().text = "hi".to_owned();
+    state.try_send_prompt();
+    pump_for(&mut state, std::time::Duration::from_millis(300));
+    let requests = requests.lock().unwrap();
+    let body = requests
+      .iter()
+      .find(|(path, _, _)| path == "/api/session/prompt")
+      .map(|(_, _, body)| body.clone())
+      .expect("prompt request");
+    let body: Value = serde_json::from_str(&body).unwrap();
+    let request_id = body["payload"]["args"]["request"]["requestId"]
+      .as_str()
+      .unwrap_or_default()
+      .to_owned();
+    assert_eq!(request_id, format!("rune-{:x}-1", state.nonce));
+    assert_ne!(request_id, "rune-1", "a restart must not repeat an id");
+    drop(requests);
+  }
+
+  fn temp_file(tag: &str) -> PathBuf {
+    let path = std::env::temp_dir().join(format!(
+      "dsh-rune-{tag}-{:x}.txt",
+      std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or(0)
+    ));
+    std::fs::write(&path, b"payload").unwrap();
+    path
+  }
+
+  #[test]
+  fn sending_keeps_other_sessions_composer_state() {
+    let mut state = ready_state();
+    let a = session(&state);
+    let b = "ses_other_composer".to_owned();
+    state.attachments.insert(
+      a.clone(),
+      vec![Attachment {
+        mime: "text/plain".to_owned(),
+        name: "a.txt".to_owned(),
+        bytes: Arc::from(vec![1u8, 2, 3]),
+        media: None,
+      }],
+    );
+    state
+      .receipts
+      .insert(a.clone(), vec![Some("rcpt-a".to_owned())]);
+    state.drafts.insert(a.clone(), TextEdit::new("hello A"));
+    state.drafts.insert(b.clone(), TextEdit::new("keep B"));
+    state
+      .receipts
+      .insert(b.clone(), vec![Some("rcpt-b".to_owned())]);
+
+    state.send_in_flight = Some(a.clone());
+    state.sent_text = "hello A".to_owned();
+    state.sent_receipts = 1;
+    state.prompt_tx.send(Ok(())).unwrap();
+    state.poll_network();
+
+    assert_eq!(state.drafts[&a].text, "", "A's sent prefix clears");
+    assert!(
+      state.attachments[&a].is_empty(),
+      "A's sent receipt is consumed"
+    );
+    assert_eq!(state.drafts[&b].text, "keep B", "B's draft is untouched");
+    assert_eq!(
+      state.receipts[&b],
+      vec![Some("rcpt-b".to_owned())],
+      "B's receipt is untouched"
+    );
+    assert_eq!(
+      state.attachments.get(&b).map(Vec::len).unwrap_or_default(),
+      0,
+      "B never owned A's attachment"
+    );
+  }
+  #[test]
+  fn cancelled_upload_does_not_attach() {
+    let (mut state, _) = live_state(
+      vec![],
+      std::time::Duration::ZERO,
+      std::time::Duration::from_millis(150),
+    );
+    pump_until(&mut state, |state| matches!(state.conn, Conn::Ready { .. }));
+    select_fixture(&mut state);
+    state.start_upload(temp_file("cancel"));
+    let id = state.uploading["ses_alpha"][0].id.clone();
+    state.composer_cancel_upload(&id);
+    pump_for(&mut state, std::time::Duration::from_millis(400));
+    assert!(state.composer_attachments().is_empty());
+    assert!(
+      state
+        .uploading
+        .get("ses_alpha")
+        .is_none_or(|items| items.is_empty())
+    );
+  }
+
+  #[test]
+  fn concurrent_uploads_all_attach() {
+    let (mut state, _) = live_state(
+      vec![],
+      std::time::Duration::ZERO,
+      std::time::Duration::from_millis(80),
+    );
+    pump_until(&mut state, |state| matches!(state.conn, Conn::Ready { .. }));
+    select_fixture(&mut state);
+    state.start_upload(temp_file("one"));
+    state.start_upload(temp_file("two"));
+    pump_until(&mut state, |state| state.composer_attachments().len() == 2);
+    assert_eq!(state.composer_uploading().len(), 0);
+  }
   #[test]
   fn superseded_search_result_is_dropped() {
     let mut state = state();

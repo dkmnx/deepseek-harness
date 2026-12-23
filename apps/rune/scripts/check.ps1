@@ -24,6 +24,7 @@ function Get-TreeNodes($Node, $Acc) {
     if ($names -contains "role") { [void]$Acc.Roles.Add([string]$Node.role) }
     if ($names -contains "text") { [void]$Acc.Texts.Add([string]$Node.text) }
     if ($names -contains "name") { [void]$Acc.Texts.Add([string]$Node.name) }
+    if ($names -contains "key" -and $Node.key) { [void]$Acc.Keys.Add([string]$Node.key) }
     foreach ($property in $Node.PSObject.Properties) { Get-TreeNodes $property.Value $Acc }
     return
   }
@@ -40,10 +41,11 @@ function Read-Tree($Path) {
   $acc = [pscustomobject]@{
     Roles = [System.Collections.Generic.HashSet[string]]::new()
     Texts = [System.Collections.Generic.HashSet[string]]::new()
+    Keys = [System.Collections.Generic.HashSet[string]]::new()
   }
   Get-TreeNodes $json.accessibility $acc
   if ($acc.Roles.Count -eq 0) { throw "accessibility subtree has no roles: $Path" }
-  [pscustomobject]@{ Raw = $raw; Roles = $acc.Roles; Texts = $acc.Texts }
+  [pscustomobject]@{ Raw = $raw; Roles = $acc.Roles; Texts = $acc.Texts; Keys = $acc.Keys }
 }
 
 Push-Location $app
@@ -61,8 +63,11 @@ try {
   $authTree = Join-Path $Out "auth-tree.json"
   $filteredTree = Join-Path $Out "filtered-tree.json"
   $liveTree = Join-Path $Out "live-tree.json"
+  $approvalTree = Join-Path $Out "approval-tree.json"
+  $questionTree = Join-Path $Out "question-tree.json"
+  $toolsTree = Join-Path $Out "tools-tree.json"
   $script = Join-Path $Out "script.json"
-  Remove-Item $listPng, $listTree, $filteredTree, $sessionPng, $sessionTree, $authTree, $liveTree, $script -ErrorAction SilentlyContinue
+  Remove-Item $listPng, $listTree, $filteredTree, $sessionPng, $sessionTree, $authTree, $liveTree, $approvalTree, $questionTree, $toolsTree, $script -ErrorAction SilentlyContinue
 
   cargo build --locked
   if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
@@ -81,7 +86,7 @@ try {
 
   $scenes = (& $exe --list-scenes) | Out-String
   if ($LASTEXITCODE -ne 0) { throw "list-scenes failed" }
-  foreach ($scene in @("list", "session", "live", "filtered", "auth")) {
+  foreach ($scene in @("list", "session", "live", "filtered", "auth", "tools", "approval", "question")) {
     if ($scenes -notmatch "(?m)^\s*$scene\s*$") { throw "scene '$scene' is not listed" }
   }
 
@@ -110,6 +115,8 @@ try {
     throw "timeline assistant text missing from accessibility nodes"
   }
   if (-not $session.Roles.Contains("scroll-view")) { throw "timeline scroll-view role missing" }
+  if (-not $session.Keys.Contains("composer")) { throw "composer missing from the session tree" }
+  if (-not $session.Keys.Contains("submit")) { throw "composer submit missing from the session tree" }
 
   & $exe --tree $liveTree --scene live
   if ($LASTEXITCODE -ne 0) { throw "live tree failed" }
@@ -119,6 +126,26 @@ try {
     throw "streamed assistant text missing from the live tree"
   }
   if (-not $live.Roles.Contains("scroll-view")) { throw "live timeline scroll-view role missing" }
+
+  & $exe --tree $toolsTree --scene tools
+  if ($LASTEXITCODE -ne 0) { throw "tools tree failed" }
+  $tools = Read-Tree $toolsTree
+  if (-not ($tools.Texts | Where-Object { $_ -like "*Ran 1 command*" })) { throw "tool card summary missing" }
+  if (-not ($tools.Texts | Where-Object { $_ -like "*Running the tests now*" })) { throw "tool turn text missing" }
+
+  & $exe --tree $approvalTree --scene approval
+  if ($LASTEXITCODE -ne 0) { throw "approval tree failed" }
+  $approval = Read-Tree $approvalTree
+  if (-not ($approval.Texts | Where-Object { $_ -like "*Allow once*" })) { throw "approval dock missing Allow once" }
+  if (-not ($approval.Texts | Where-Object { $_ -like "*Run the test suite*" })) { throw "approval dock missing the request reason" }
+  if (-not ($approval.Texts | Where-Object { $_ -like "*Request 1 of 1*" })) { throw "pending counter missing" }
+  if (-not $approval.Keys.Contains("dsh-delegate")) { throw "delegate action missing" }
+
+  & $exe --tree $questionTree --scene question
+  if ($LASTEXITCODE -ne 0) { throw "question tree failed" }
+  $question = Read-Tree $questionTree
+  if (-not ($question.Texts | Where-Object { $_ -like "*Which target should the build use*" })) { throw "question dock missing the question" }
+  if (-not ($question.Texts | Where-Object { $_ -like "*release*" })) { throw "question dock missing an option" }
 
   & $exe --tree $authTree --scene auth
   if ($LASTEXITCODE -ne 0) { throw "auth tree failed" }
@@ -131,7 +158,7 @@ try {
   & $exe --script $script --scene list
   if ($LASTEXITCODE -ne 0) { throw "script smoke failed" }
 
-  Write-Output "PASS rune-client: build, tests, list, filtered, timeline, live, auth, accessibility"
+  Write-Output "PASS rune-client: build, tests, list, filtered, timeline, live, composer, dock, auth, accessibility"
   Write-Output "artifacts: $Out"
 }
 finally {
