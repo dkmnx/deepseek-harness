@@ -4,8 +4,8 @@ Exit criteria: a signed bundle runs P0–P1; sidecar port/token handoff verified
 packaging; split panes via reused `opencode-feature-panels` (`PanelsHost`) and code/diff views via
 `opencode-code-view` where P1 needs them.
 
-Status: **sidecar, sidecar-driven host, and `rune bundle` are done and verified; the P1 views are
-the remaining part of this slice and are tracked in the plan's Appendix L.**
+Status: **sidecar, sidecar-driven host, `rune bundle`, and the P1 panels foundation with a
+subagent panel are done and verified; the remaining P1 views are tracked in the plan's Appendix L.**
 
 ## Sidecar verification (plan §7)
 
@@ -52,6 +52,17 @@ in **8.3 s**: `dist-exe/deepseek-harness-sdk-runtime-win-x64.exe` (288.8 MB), `-
 - Bundled binary: `dsh-rune-windows-x86_64/dsh-rune.exe --sidecar-probe` auto-located the sidecar,
   returned `{"sessionsLoaded":true,"sessions":0,"conn":"Connected","error":""}` in 11.9 s, and left
   no sidecar process behind.
+
+## P1 panels foundation
+
+`opencode-feature-panels` (pinned git rev) is a dependency; `DshState` implements `opencode_kernel::AppEnv` and `PanelsHost` with the reused side region, the side toggle, and one DSH panel:
+
+- Plugin `dsh-subagents` lists the direct child Sessions of the routed Session (`parentSessionId`), badges their count, and renders pressable rows that select the child.
+- Selecting a parent Session opens the tab automatically; the panel also appears through the reused toggle.
+- `side` is a `rune::Tracked<SideState>`, so the panels crate's resolved-region cache invalidates when a tab is placed; a plain field left the first empty resolution cached and the strip at zero width.
+- Scene `subagents` asserts the tab, the panel body key, and the child row.
+
+`cargo test` now covers 67 cases (the added host test pins tab placement and the resolved entry).
 
 ## Limits
 

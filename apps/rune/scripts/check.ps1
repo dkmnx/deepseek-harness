@@ -66,8 +66,9 @@ try {
   $approvalTree = Join-Path $Out "approval-tree.json"
   $questionTree = Join-Path $Out "question-tree.json"
   $toolsTree = Join-Path $Out "tools-tree.json"
+  $subagentsTree = Join-Path $Out "subagents-tree.json"
   $script = Join-Path $Out "script.json"
-  Remove-Item $listPng, $listTree, $filteredTree, $sessionPng, $sessionTree, $authTree, $liveTree, $approvalTree, $questionTree, $toolsTree, $script -ErrorAction SilentlyContinue
+  Remove-Item $listPng, $listTree, $filteredTree, $sessionPng, $sessionTree, $authTree, $liveTree, $approvalTree, $questionTree, $toolsTree, $subagentsTree, $script -ErrorAction SilentlyContinue
 
   cargo build --locked
   if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
@@ -86,7 +87,7 @@ try {
 
   $scenes = (& $exe --list-scenes) | Out-String
   if ($LASTEXITCODE -ne 0) { throw "list-scenes failed" }
-  foreach ($scene in @("list", "session", "live", "filtered", "auth", "tools", "approval", "question")) {
+  foreach ($scene in @("list", "session", "live", "filtered", "auth", "tools", "subagents", "approval", "question")) {
     if ($scenes -notmatch "(?m)^\s*$scene\s*$") { throw "scene '$scene' is not listed" }
   }
 
@@ -127,6 +128,13 @@ try {
   }
   if (-not $live.Roles.Contains("scroll-view")) { throw "live timeline scroll-view role missing" }
 
+  & $exe --tree $subagentsTree --scene subagents
+  if ($LASTEXITCODE -ne 0) { throw "subagents tree failed" }
+  $subagents = Read-Tree $subagentsTree
+  if (-not ($subagents.Texts | Where-Object { $_ -like "*Subagents*" })) { throw "subagent tab missing" }
+  if (-not $subagents.Keys.Contains("dsh-subagents-ses_alpha_fixture")) { throw "subagent panel body missing" }
+  if (-not $subagents.Keys.Contains("ses_child_fixture")) { throw "subagent row missing" }
+
   & $exe --tree $toolsTree --scene tools
   if ($LASTEXITCODE -ne 0) { throw "tools tree failed" }
   $tools = Read-Tree $toolsTree
@@ -158,7 +166,7 @@ try {
   & $exe --script $script --scene list
   if ($LASTEXITCODE -ne 0) { throw "script smoke failed" }
 
-  Write-Output "PASS rune-client: build, tests, list, filtered, timeline, live, composer, dock, auth, accessibility"
+  Write-Output "PASS rune-client: build, tests, list, filtered, timeline, live, composer, dock, subagents, auth, accessibility"
   Write-Output "artifacts: $Out"
 }
 finally {

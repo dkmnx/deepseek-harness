@@ -6,12 +6,17 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread;
 
+use opencode_feature_panels::{
+  PanelRegistration, PanelSessionCtx, PanelTabDesc, PanelViewCtx, PanelsHost, SessionPane,
+  SideState,
+};
 use opencode_kit::model::{Attachment, Pending, Transcript};
 use rune::TextEdit;
 use rune_knobs::Knobs;
 use serde_json::Value;
 use session_view::composer::ComposerHost;
 use session_view::dock::{Dock, DockHost};
+use session_view::palette::Pal;
 use session_view::{TimelineHost, ViewState};
 
 use crate::NOW_MS_BASE;
@@ -21,6 +26,9 @@ use crate::model::adapter::{self, SESSION_ID, fixture_transcript};
 use crate::session::{SessionSearchItem, SessionSummary};
 use crate::transport::follow::{self, Follow, FollowEvent};
 use crate::transport::{self, Config, Event};
+
+/// Panel plugin id for the DSH subagent list.
+pub const SUBAGENTS_PLUGIN: &str = "dsh-subagents";
 
 /// Connection state shown in the shell.
 #[derive(Debug, Default)]
@@ -185,6 +193,7 @@ pub struct DshState {
   pub(crate) clock: f64,
   pub(crate) now_ms: i64,
   pub(crate) view: ViewState,
+  pub(crate) side: rune::Tracked<SideState>,
 }
 
 /// Whether this run renders headlessly (snap/tree/script/frames/trace).
@@ -249,6 +258,7 @@ impl DshState {
       clock: 0.0,
       now_ms: NOW_MS_BASE,
       view: ViewState::default(),
+      side: rune::Tracked::new(SideState::default()),
     }
   }
 
@@ -325,6 +335,29 @@ impl DshState {
       .transcripts
       .insert(session_id.to_owned(), SessionTranscript::start(session_id));
     self.open_follow(None);
+    self.open_subagents_tab(session_id);
+  }
+
+  /// Subagent Sessions whose direct parent is `session_id`, newest first.
+  pub fn children_of(&self, session_id: &str) -> Vec<&SessionSummary> {
+    let mut children: Vec<&SessionSummary> = self
+      .sessions
+      .iter()
+      .filter(|summary| summary.parent_session_id.as_deref() == Some(session_id))
+      .collect();
+    children.sort_by_key(|summary| std::cmp::Reverse(summary.updated_at));
+    children
+  }
+
+  /// Opens the subagent tab for a Session that has children.
+  fn open_subagents_tab(&mut self, session_id: &str) {
+    if self.children_of(session_id).is_empty() {
+      return;
+    }
+    let key = format!("{SUBAGENTS_PLUGIN}:{session_id}");
+    opencode_feature_panels::state::open_side_tab_for_session(
+      self, session_id, &key, None, false, false,
+    );
   }
 
   /// The transcript of the selected Session.
@@ -1093,6 +1126,21 @@ pub fn connection_config() -> (String, Option<String>) {
   (base, token)
 }
 
+/// Fixture rows with one subagent child of the alpha session.
+pub fn fixture_sessions_with_child() -> Vec<SessionSummary> {
+  let mut sessions = fixture_sessions();
+  sessions.push(SessionSummary {
+    session_id: "ses_child_fixture".to_owned(),
+    updated_at: NOW_MS_BASE - 30_000,
+    running: false,
+    blank: false,
+    agent_available: true,
+    parent_session_id: Some("ses_alpha_fixture".to_owned()),
+    cwd: Some("/work/deepseek-harness".to_owned()),
+  });
+  sessions
+}
+
 /// Deterministic rows for headless snapshots.
 pub fn fixture_sessions() -> Vec<SessionSummary> {
   vec![
@@ -1340,6 +1388,96 @@ impl DockHost for DshState {
       .iter()
       .find(|item| item.id == id)
       .is_some_and(|item| item.responding)
+  }
+}
+
+impl opencode_kernel::AppEnv for DshState {
+  fn clock(&self) -> f64 {
+    self.clock
+  }
+
+  fn now_ms(&self) -> i64 {
+    self.now_ms
+  }
+
+  fn active_session_id(&self) -> Option<&str> {
+    self.selected.as_deref()
+  }
+}
+
+impl PanelsHost for DshState {
+  fn side(&self) -> &SideState {
+    &self.side
+  }
+
+  fn side_mut(&mut self) -> &mut SideState {
+    &mut self.side
+  }
+
+  fn session_directory(&self, sid: &str) -> Option<&str> {
+    self
+      .sessions
+      .iter()
+      .find(|summary| summary.session_id == sid)
+      .and_then(|summary| summary.cwd.as_deref())
+  }
+
+  fn knobs(&self) -> &Knobs {
+    &self.knobs
+  }
+
+  fn panel_providers(&self) -> Vec<PanelRegistration> {
+    vec![PanelRegistration::new(
+      SUBAGENTS_PLUGIN,
+      40,
+      SessionPane::Side,
+      false,
+    )]
+  }
+
+  fn panel_list(&self, ctx: &PanelSessionCtx<'_>) -> Vec<PanelTabDesc> {
+    if ctx.plugin != SUBAGENTS_PLUGIN {
+      return Vec::new();
+    }
+    let children = self.children_of(ctx.session_id);
+    if children.is_empty() {
+      return Vec::new();
+    }
+    let mut tab = PanelTabDesc::new(ctx.session_id, "Subagents");
+    tab.badge = Some(children.len().to_string());
+    tab.fallback = true;
+    vec![tab]
+  }
+
+  fn panel_render(&self, p: &Pal, ctx: &PanelViewCtx<'_>) -> rune::El {
+    if ctx.plugin != SUBAGENTS_PLUGIN {
+      return rune::el();
+    }
+    let mut list = rune::col()
+      .key(format!("dsh-subagents-{}", ctx.tab.id))
+      .w_full()
+      .gap(4.0)
+      .padding(8.0);
+    for child in self.children_of(ctx.session_id) {
+      let id = child.session_id.clone();
+      list = list.child(
+        rune::row()
+          .key(&child.session_id)
+          .w_full()
+          .radius(6.0)
+          .px(8.0)
+          .py(4.0)
+          .gap(6.0)
+          .center_y()
+          .on_press(move |s: &mut DshState| s.select(&id))
+          .child(rune::text(crate::short_id(&child.session_id)).color(p.text))
+          .children(
+            (!crate::cwd_label(&child.cwd).is_empty())
+              .then(|| rune::text(crate::cwd_label(&child.cwd)).color(p.muted)),
+          ),
+      );
+    }
+    list
   }
 }
 
@@ -2465,6 +2603,32 @@ mod tests {
     state.start_upload(temp_file("two"));
     pump_until(&mut state, |state| state.composer_attachments().len() == 2);
     assert_eq!(state.composer_uploading().len(), 0);
+  }
+  #[test]
+  fn selecting_a_parent_places_the_subagents_tab() {
+    let mut state = DshState::offline();
+    state.sessions = fixture_sessions_with_child();
+    state.select("ses_alpha_fixture");
+    let tabs = state
+      .side
+      .sessions
+      .get("ses_alpha_fixture")
+      .map(|side| side.tab_state.tabs.all.clone())
+      .unwrap_or_default();
+    assert!(
+      tabs.iter().any(|key| key.starts_with("dsh-subagents:")),
+      "tabs: {tabs:?}"
+    );
+    let region = opencode_feature_panels::state::resolve_side_region(&state).expect("region");
+    let keys: Vec<&str> = region
+      .entries
+      .iter()
+      .map(|entry| entry.key.as_str())
+      .collect();
+    assert!(
+      keys.iter().any(|key| key.starts_with("dsh-subagents:")),
+      "entries: {keys:?}"
+    );
   }
   #[test]
   fn superseded_search_result_is_dropped() {

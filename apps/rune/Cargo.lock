@@ -187,6 +187,7 @@ dependencies = [
 name = "dsh-rune"
 version = "0.0.1"
 dependencies = [
+ "opencode-feature-panels",
  "opencode-kernel",
  "opencode-kit",
  "opencode-ui",
@@ -549,6 +550,23 @@ name = "once_cell"
 version = "1.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
+
+[[package]]
+name = "opencode-feature-panels"
+version = "0.0.1"
+source = "git+https://github.com/anomalyco/opencode?rev=41cf27661ac641f93ed791face65a9663defc9b3#41cf27661ac641f93ed791face65a9663defc9b3"
+dependencies = [
+ "opencode-i18n",
+ "opencode-kernel",
+ "opencode-runtime",
+ "opencode-ui",
+ "rune",
+ "rune-kit-core",
+ "rune-knobs",
+ "rune-theme-opencode",
+ "rustc-hash",
+ "serde_json",
+]
 
 [[package]]
 name = "opencode-i18n"

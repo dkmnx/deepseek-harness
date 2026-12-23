@@ -70,8 +70,8 @@ with `sidecar/`, writes a portable directory plus a zip, and prints the receipt.
 
 Scenes: `list` (session rows), `filtered` (a filter query), `session` (the scaffold timeline
 fixture with the composer), `live` (a fixture follow snapshot plus a live chunk replayed through
-the fold), `tools` (a finished tool call card), `approval` and `question` (the dock faces), and
-`auth` (missing token). Pass requires the `--tree` output to contain the expected text, keys, and
+the fold), `tools` (a finished tool call card), `subagents` (the reused side panel with a child Session),
+`approval` and `question` (the dock faces), and `auth` (missing token). Pass requires the `--tree` output to contain the expected text, keys, and
 roles; a produced PNG alone is not evidence.
 
 ## Evidence

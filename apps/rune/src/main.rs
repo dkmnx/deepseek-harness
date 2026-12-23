@@ -62,7 +62,7 @@ fn on_key(s: &mut DshState, ev: &rune::KeyEvent, tx: &mut Tx) -> bool {
   false
 }
 
-fn short_id(id: &str) -> String {
+pub(crate) fn short_id(id: &str) -> String {
   let chars: Vec<char> = id.chars().collect();
   if chars.len() <= 18 {
     return id.to_owned();
@@ -72,7 +72,7 @@ fn short_id(id: &str) -> String {
   format!("{head}…{tail}")
 }
 
-fn cwd_label(cwd: &Option<String>) -> String {
+pub(crate) fn cwd_label(cwd: &Option<String>) -> String {
   cwd
     .as_deref()
     .and_then(|path| path.rsplit(['\\', '/']).next())
@@ -269,19 +269,37 @@ fn view(s: &DshState, cx: &mut Cx<DshState>) -> El {
     .fill(p.bg_base)
     .padding(18.0)
     .gap(10.0)
-    .child(status(s, &p))
+    .child(
+      row()
+        .key("dsh-header")
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(status(s, &p))
+        .children(opencode_feature_panels::view::side_toggle(s, &p)),
+    )
     .child(body)
     .children(pending_row)
     .children((!composer_note.is_empty()).then(|| text(composer_note).color(p.danger)))
     .child(session_view::composer::composer(s, &p));
 
+  let side =
+    opencode_feature_panels::view::side_region(s, &p, cx.window_size().0, 0.0, [0.0, 0.0], cx);
   col()
     .key("dsh-root")
     .w_full()
     .h_full()
     .fill(p.bg_deep)
     .padding(8.0)
-    .child(row().w_full().h_full().gap(8.0).child(sidebar).child(main))
+    .child(
+      row()
+        .w_full()
+        .h_full()
+        .gap(8.0)
+        .child(sidebar)
+        .child(main)
+        .child(side),
+    )
     .children(session_view::overlays(s, &p, cx))
 }
 
@@ -560,6 +578,13 @@ fn main() {
       }),
       ("session", |s: &mut DshState| host::install_fixture(s)),
       ("live", |s: &mut DshState| host::install_live_fixture(s)),
+      ("subagents", |s: &mut DshState| {
+        s.conn = Conn::Ready {
+          home: "/work/deepseek-harness".to_owned(),
+        };
+        s.sessions = host::fixture_sessions_with_child();
+        s.select("ses_alpha_fixture");
+      }),
       ("tools", |s: &mut DshState| host::install_tools(s)),
       ("approval", |s: &mut DshState| host::install_approval(s)),
       ("question", |s: &mut DshState| host::install_question(s)),
